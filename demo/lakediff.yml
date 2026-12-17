@@ -1,0 +1,16 @@
+# Catalogs for the docker-compose demo. No secrets here: S3 credentials come from the
+# standard AWS environment variables (the Makefile exports the demo ones).
+catalogs:
+  demo_iceberg:
+    format: iceberg
+    type: rest
+    uri: http://localhost:8181
+    s3.endpoint: http://localhost:9000
+    s3.region: us-east-1
+  demo_delta:
+    format: delta
+    type: path
+    storage_options:
+      AWS_ENDPOINT_URL: http://localhost:9000
+      AWS_REGION: us-east-1
+      AWS_ALLOW_HTTP: "true"

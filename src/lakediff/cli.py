@@ -166,8 +166,9 @@ def _cmd_run(argv: list[str], out: Console, err: Console) -> int:
     else:
         out.print()
         different = len(outcomes) - identical - errors
+        noun = "check" if len(outcomes) == 1 else "checks"
         out.print(
-            f"[bold]{len(outcomes)} checks:[/] {identical} identical, {different} different, {errors} errors"
+            f"[bold]{len(outcomes)} {noun}:[/] {identical} identical, {different} different, {errors} errors"
         )
     return exit_code
 

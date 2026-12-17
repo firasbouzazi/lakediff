@@ -1,0 +1,31 @@
+# Demo stack: SeaweedFS (S3-compatible storage) + an Iceberg REST catalog storing its data there.
+# The credentials (demo/s3.json) are throwaway values for local containers only.
+services:
+  s3:
+    image: chrislusf/seaweedfs:4.58
+    command: server -dir=/data -s3 -s3.port=9000 -s3.config=/etc/seaweedfs/s3.json -volume.max=0
+    volumes:
+      - ./demo/s3.json:/etc/seaweedfs/s3.json:ro
+    ports:
+      - "9000:9000"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/healthz"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.0
+    depends_on:
+      s3:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://s3:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    ports:
+      - "8181:8181"

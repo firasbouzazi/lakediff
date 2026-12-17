@@ -122,7 +122,7 @@ def test_run_checks(tables, tmp_path, capsys):
     checks.mkdir()
     _check(checks, "a_same", tables["left"], tables["same"])
     assert main(["run", str(checks), "-c", tables["config"]]) == 0
-    assert "1 checks: 1 identical, 0 different, 0 errors" in capsys.readouterr().out
+    assert "1 check: 1 identical, 0 different, 0 errors" in capsys.readouterr().out
 
     _check(checks, "b_other", tables["left"], tables["other"], rules={"float_tolerance": 0.01})
     assert main(["run", str(checks), "-c", tables["config"]]) == 1
