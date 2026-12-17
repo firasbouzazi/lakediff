@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import zoneinfo
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -23,6 +25,10 @@ class Rules:
     def __post_init__(self) -> None:
         if self.float_tolerance is not None and self.float_tolerance <= 0:
             raise ConfigError("float_tolerance must be > 0")
+        try:
+            zoneinfo.ZoneInfo(self.timezone)
+        except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+            raise ConfigError(f"unknown timezone {self.timezone!r}") from None
         if self.timestamp_precision is not None and self.timestamp_precision not in TIMESTAMP_PRECISIONS:
             raise ConfigError(f"timestamp_precision must be one of {sorted(TIMESTAMP_PRECISIONS)}")
 
@@ -118,16 +124,68 @@ def _is_numeric(t: pa.DataType) -> bool:
 # --- SQL expressions (DuckDB) -------------------------------------------------------------
 
 
+def _sql_str(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def is_string_type(duck_type: str) -> bool:
+    return duck_type.upper() in ("VARCHAR", "TEXT", "STRING")
+
+
+def is_float_type(duck_type: str) -> bool:
+    return duck_type.upper() in ("FLOAT", "DOUBLE", "REAL")
+
+
+def is_numeric_type(duck_type: str) -> bool:
+    t = duck_type.upper()
+    ints = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER")
+    return is_float_type(t) or t.startswith("DECIMAL") or t in (*ints, "UBIGINT", "UHUGEINT")
+
+
+def is_timestamp_type(duck_type: str) -> bool:
+    return duck_type.upper().startswith("TIMESTAMP")
+
+
 def normalize_expr(col: str, duck_type: str, rules: Rules) -> str:
-    """SQL expression normalizing one side's column before it is cast to the common type."""
-    return col
+    """SQL expression normalizing one side's column before it is cast to the common type.
+
+    Timestamps all become naive UTC: tz-aware values are converted to UTC, naive values are
+    interpreted in ``rules.timezone``.
+    """
+    t = duck_type.upper()
+    expr = col
+    if is_string_type(t):
+        if rules.trim_strings:
+            expr = f"trim({expr})"
+        if rules.null_equals_empty_string:
+            expr = f"nullif({expr}, '')"
+    elif t == "TIMESTAMP WITH TIME ZONE":
+        expr = f"({expr} AT TIME ZONE 'UTC')"
+    elif is_timestamp_type(t) and rules.timezone.upper() != "UTC":
+        expr = f"(({expr}::TIMESTAMP AT TIME ZONE {_sql_str(rules.timezone)}) AT TIME ZONE 'UTC')"
+    if is_timestamp_type(t) and rules.timestamp_precision:
+        unit = TIMESTAMP_PRECISIONS[rules.timestamp_precision]
+        expr = f"date_trunc('{unit}', {expr}::TIMESTAMP)"
+    return expr
+
+
+def tolerance_decimals(tolerance: float) -> int:
+    """Decimals ``d`` such that ``round(a, d) == round(b, d)`` implies ``|a - b| <= tolerance``."""
+    return max(0, math.ceil(-math.log10(tolerance)))
 
 
 def hash_expr(col: str, duck_type: str, rules: Rules) -> str:
     """SQL expression fed to the row hash for an already normalized and cast column."""
+    if rules.float_tolerance is not None and is_float_type(duck_type):
+        return f"round({col}, {tolerance_decimals(rules.float_tolerance)})"
     return col
 
 
 def differs_expr(left: str, right: str, duck_type: str, rules: Rules) -> str:
     """SQL predicate: true when two normalized values count as different."""
+    if rules.float_tolerance is not None and is_float_type(duck_type):
+        # The relative slack absorbs binary floating-point noise (0.3 - 0.2 > 0.1).
+        tol = rules.float_tolerance * (1 + 1e-9)
+        within = f"coalesce(abs({left} - {right}) <= {tol!r}, false)"  # NULL vs value: not within
+        return f"(NOT ({left} IS NOT DISTINCT FROM {right} OR {within}))"
     return f"({left} IS DISTINCT FROM {right})"

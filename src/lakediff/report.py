@@ -90,7 +90,9 @@ class DiffResult:
     @property
     def data_identical(self) -> bool:
         counts_ok = self.counts is None or self.counts.equal
-        buckets_ok = self.buckets is None or self.buckets.mismatched == 0
+        # A mismatched bucket is not a difference by itself: with float_tolerance, values within
+        # tolerance can round apart. The row-level step (which then always runs) decides.
+        buckets_ok = self.buckets is None or self.buckets.mismatched == 0 or self.mismatches is not None
         rows_ok = not (self.only_left or self.only_right or self.changed or self.duplicate_keys)
         return counts_ok and buckets_ok and rows_ok
 

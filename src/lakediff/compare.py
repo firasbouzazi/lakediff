@@ -11,8 +11,25 @@ import pyarrow as pa
 
 from lakediff.config import CheckSpec, Config, load_config, parse_table_ref
 from lakediff.errors import ConfigError
-from lakediff.normalize import INCOMPATIBLE, Rules, classify_types, differs_expr, hash_expr, normalize_expr
-from lakediff.report import BucketResult, ColumnComparison, CountResult, DiffResult, SchemaResult
+from lakediff.normalize import (
+    INCOMPATIBLE,
+    Rules,
+    classify_types,
+    differs_expr,
+    hash_expr,
+    is_numeric_type,
+    is_string_type,
+    is_timestamp_type,
+    normalize_expr,
+)
+from lakediff.report import (
+    BucketResult,
+    ColumnComparison,
+    ColumnProfile,
+    CountResult,
+    DiffResult,
+    SchemaResult,
+)
 from lakediff.sources import OpenedTable, open_table
 
 
@@ -103,6 +120,7 @@ class Engine:
 
     def __init__(self) -> None:
         self.con = duckdb.connect()
+        self.run("SET TimeZone = 'UTC'")
 
     def run(self, query: str) -> None:
         self.con.execute(query).fetchall()
@@ -232,6 +250,89 @@ class Engine:
         counts["duplicate_keys"] = self.count("dups")
         return counts
 
+    def profiles(self, examples: int = 3) -> list[ColumnProfile]:
+        """Per changed column: affected rows, a few examples and pattern hints."""
+        out = []
+        names = [c.name for c in self.cols]
+        order = ", ".join(f"c{i}" for i in self.key_idx)
+        for i, t in enumerate(self.types):
+            if i in self.key_idx:
+                continue
+            where = f"FROM rowdiff WHERE kind = 'changed' AND list_contains(changed_idx, {i})"
+            affected = self.scalar(f"SELECT count(*) {where}")
+            if not affected:
+                continue
+            rows = self.sql(f"SELECT {order}, l{i}, r{i} {where} ORDER BY {order} LIMIT {examples}")
+            key_names = [names[k] for k in self.key_idx]
+            sample = [
+                {"key": dict(zip(key_names, row[:-2], strict=True)), "left": row[-2], "right": row[-1]}
+                for row in rows
+            ]
+            hints = [h for h in self._hints(i, t, where, affected) if h]
+            out.append(ColumnProfile(column=names[i], affected=affected, examples=sample, hints=hints))
+        return out
+
+    def _hints(self, i: int, t: str, where: str, affected: int) -> list[str]:
+        lv, rv = f"l{i}", f"r{i}"
+        both = f"{where} AND {lv} IS NOT NULL AND {rv} IS NOT NULL"
+
+        def share(matching: int, text: str) -> str | None:
+            """Report a pattern if it explains every affected row, or at least half of them."""
+            if matching == affected:
+                return text
+            if matching * 2 >= affected and matching:
+                return f"{text} (on {matching:,} of {affected:,} rows)"
+            return None
+
+        hints: list[str | None] = []
+        if is_string_type(t):
+            n = self.scalar(
+                f"SELECT count(*) {where} AND ({lv} IS NULL AND {rv} = '' OR {lv} = '' AND {rv} IS NULL)"
+            )
+            hints.append(share(n, "NULL vs empty string, see rule null_equals_empty_string"))
+            n = self.scalar(f"SELECT count(*) {both} AND trim({lv}) = trim({rv})")
+            hints.append(share(n, "whitespace-only differences, see rule trim_strings"))
+            n = self.scalar(f"SELECT count(*) {both} AND lower({lv}) = lower({rv}) AND {lv} <> {rv}")
+            hints.append(share(n, "case-only differences"))
+        elif is_timestamp_type(t):
+            diffs = self.sql(f"SELECT epoch({rv}) - epoch({lv}) AS d, count(*) {both} GROUP BY 1")
+            whole_hours = [(d, n) for d, n in diffs if d and float(d) % 3600 == 0]
+            n = sum(n for _, n in whole_hours)
+            if len(whole_hours) == 1:
+                hours = int(float(whole_hours[0][0]) // 3600)
+                hints.append(share(n, f"shifted {hours:+d}h, likely a timezone issue"))
+            elif whole_hours:
+                hints.append(share(n, "shifted by whole hours, likely a timezone or DST issue"))
+            n = self.scalar(
+                f"SELECT count(*) {both} AND date_trunc('second', {lv}::TIMESTAMP) "
+                f"= date_trunc('second', {rv}::TIMESTAMP)"
+            )
+            hints.append(share(n, "sub-second differences, see rule timestamp_precision"))
+        elif is_numeric_type(t):
+            offsets = self.sql(f"SELECT round(({rv} - {lv})::DOUBLE, 9) AS d, count(*) {both} GROUP BY 1")
+            if len(offsets) == 1:
+                d = float(offsets[0][0])
+                hints.append(share(int(offsets[0][1]), f"constant offset {d:+g}"))
+            rounding = None
+            for k in range(5):
+                n = self.scalar(f"SELECT count(*) {both} AND round({lv}::DOUBLE, {k}) = {rv}::DOUBLE")
+                rounding = share(n, f"right is left rounded to {k} decimals")
+                if rounding:
+                    break
+                n = self.scalar(f"SELECT count(*) {both} AND round({rv}::DOUBLE, {k}) = {lv}::DOUBLE")
+                rounding = share(n, f"left is right rounded to {k} decimals")
+                if rounding:
+                    break
+            hints.append(rounding)
+        # NULL on one side only; for strings, '' vs NULL is already covered above.
+        not_empty = f" AND {lv} <> ''" if is_string_type(t) else ""
+        n = self.scalar(f"SELECT count(*) {where} AND {rv} IS NULL AND {lv} IS NOT NULL{not_empty}")
+        hints.append(share(n, "NULL on the right only"))
+        not_empty = f" AND {rv} <> ''" if is_string_type(t) else ""
+        n = self.scalar(f"SELECT count(*) {where} AND {lv} IS NULL AND {rv} IS NOT NULL{not_empty}")
+        hints.append(share(n, "NULL on the left only"))
+        return [h for h in hints if h]
+
     def mismatches(self, max_rows: int) -> pa.Table:
         """Up to ``max_rows`` differing rows, keyed by the original (left) column names."""
         names = [c.name for c in self.cols]
@@ -320,6 +421,7 @@ def diff(
     result.changed = counts["changed"]
     result.duplicate_keys = counts["duplicate_keys"]
     result.mismatches = engine.mismatches(max_rows)
+    result.profiles = engine.profiles()
     return result
 
 
