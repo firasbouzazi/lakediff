@@ -16,8 +16,8 @@ and tells you *where* they differ and *why*: missing rows, duplicate keys, a tim
 shifted by one hour, amounts rounded, NULLs turned into empty strings. Built for validating
 migrations (Hive to Delta, Delta to Iceberg, on-prem to cloud) and replications.
 
-> Status: early. Iceberg (PyIceberg catalogs), Delta (by path) and Hive (Hive Metastore,
-> non-ACID tables) are supported today; Unity Catalog, Glue and S3 Tables are on the
+> Status: early. Iceberg (PyIceberg catalogs), Delta (by path) and Hive (Hive Metastore, with
+> HiveServer2 for ACID tables and views) are supported today; Unity Catalog, Glue and S3 Tables are on the
 > [roadmap](#roadmap).
 
 ## Install
@@ -59,6 +59,13 @@ catalogs:
     kerberos: true                 # uses your Kerberos ticket (kinit); needs lakediff[hive-kerberos]
     storage_options:               # for s3/s3a table locations
       AWS_REGION: eu-west-1
+    hiveserver2:                   # optional: for ACID tables, views and other formats
+      host: hs2.example.com
+      port: 10000
+      auth: GSSAPI                 # GSSAPI (Kerberos) | LDAP | PLAIN | NOSASL
+      # user: ${HS2_USER}          # LDAP / PLAIN
+      # password: ${HS2_PASSWORD}
+      use_ssl: true
 ```
 
 - Keys other than `format` are passed to PyIceberg as catalog properties (`s3.endpoint`,
@@ -67,9 +74,10 @@ catalogs:
   (`AWS_PROFILE`, instance roles, ...). A literal value in a secret-looking key (`credential`,
   `token`, `*secret*`, `*password*`, ...) is rejected.
 - Delta tables need no catalog: `delta:/path/or/s3://uri` always works.
-- Hive tables are read from their files (Parquet, ORC, text), with the metastore schema as the
-  source of truth. Supported locations: `file:`, `s3:`/`s3a:`, `hdfs:` (needs libhdfs and a
-  Hadoop classpath on the machine running lakediff) and `gs:`. See [Hive tables](#hive-tables).
+- Hive tables are read from their files (Parquet, ORC, text) when possible, with the metastore
+  schema as the source of truth, and through HiveServer2 otherwise. Supported locations:
+  `file:`, `s3:`/`s3a:`, `hdfs:` (needs libhdfs and a Hadoop classpath on the machine running
+  lakediff) and `gs:`. See [Hive tables](#hive-tables).
 
 ### 2. Diff two tables
 
@@ -234,7 +242,7 @@ How lakediff relates to neighbouring tools, based on their own documentation:
 |---|---|---|---|---|
 | What it compares | two tables in any supported format/catalog | two tables in SQL databases | two tables (local files, some warehouses) | the same table on two lakeFS refs |
 | Reads Iceberg/Delta natively, with deletes | yes (PyIceberg, delta-rs) | only through a SQL engine that can read them | not as table formats (Parquet, CSV, DuckDB) | Iceberg via a Spark extension, Delta via a server plugin |
-| Reads Hive Metastore tables | yes, from their files (non-ACID) | through a SQL engine (Hive, Trino, ...) | not documented | no |
+| Reads Hive Metastore tables | yes, from their files, or HiveServer2 for ACID tables and views | through a SQL engine (Hive, Trino, ...) | not documented | no |
 | Across formats (Iceberg vs Delta) | yes | if one engine can query both | no | no |
 | Where hashing runs | local DuckDB (pushdown on roadmap) | pushed down to each database | local or warehouse | Spark / lakeFS server |
 | Algorithm | key-hash buckets, row diff in mismatched buckets | recursive segment checksums, or a join in one database | join-based diff | `EXCEPT` queries (Iceberg), table history (Delta) |
@@ -246,6 +254,27 @@ lakeFS if your data is versioned in lakeFS and you are comparing branches. laked
 cross-format, cross-catalog lakehouse validation.
 
 ## Hive tables
+
+lakediff picks a route per table, set by `read:` on the catalog:
+
+| `read:` | Parquet, ORC, text tables | ACID tables, views, Avro and other formats |
+|---|---|---|
+| `auto` (default) | files | HiveServer2 |
+| `files` | files | rejected |
+| `hiveserver2` | HiveServer2 | HiveServer2 |
+
+Transactional (ACID) tables, including insert-only ones, are always read through HiveServer2:
+their base and delta directories cannot be read correctly without the metastore's transaction
+state. lakediff runs `SELECT <columns> FROM db.table`, so updates and deletes are applied by Hive.
+Without a `hiveserver2` block those tables are rejected with an explanation. Use
+`read: hiveserver2` when the files are not reachable from where lakediff runs.
+
+Reading ACID tables needs HiveServer2 to use the `DbTxnManager`, which is the default on Cloudera
+CDP. If it does not, set it for lakediff's sessions with
+`session_config: {hive.support.concurrency: "true", hive.txn.manager: org.apache.hadoop.hive.ql.lockmgr.DbTxnManager}`
+(the server must allow these settings).
+
+Reading from files:
 
 - The metastore schema wins: file columns are matched by name (case-insensitive) and cast to the
   declared types; columns added after a file was written read as NULL; old ORC files with
@@ -260,22 +289,30 @@ cross-format, cross-catalog lakehouse validation.
   subdirectories such as `HIVE_UNION_SUBDIR_1` are read.
 - Row counts are always scanned: Hive statistics can be stale.
 
+Reading through HiveServer2:
+
+- Values are fetched as text (complex types as JSON) and converted to the metastore's declared
+  types with the same rules as text files, so both routes give identical results.
+- Rows are fetched in batches of 10,000 (`batch_size:` in the `hiveserver2` block). The whole
+  table goes over the HiveServer2 connection, which is slower than reading files: use it for the
+  tables that need it.
+
 ## Limitations
 
 - Iceberg equality deletes cannot be read by PyIceberg: lakediff stops with exit code 2 rather
   than report wrong results. Iceberg v3 deletion vectors are not supported yet.
 - Delta tables are referenced by path only (no Unity Catalog yet).
-- Hive transactional (ACID) tables, including insert-only ones, are rejected: their delta
-  directories cannot be read correctly without the metastore's transaction state. Also not yet
-  supported: views, Avro/SequenceFile/RCFile/custom SerDes, text tables with complex types or
-  `escape.delim`, Spark datasource tables without a Hive-compatible schema.
-- Hive partitions are not pruned by `where` yet: every partition is read.
+- Hive ACID tables, views and formats other than Parquet, ORC and text need HiveServer2. Not
+  supported from files: text tables with complex types or `escape.delim` (read them through
+  HiveServer2). Not supported at all: Spark datasource tables without a Hive-compatible schema.
+- Hive partitions are not pruned by `where` yet, and `where` is not sent to HiveServer2: every
+  partition is read.
 - Nested types are compared as values; type changes inside them are not classified.
 - `where` is applied after reading, not pushed down to the readers.
 
 ## Roadmap
 
-- Hive ACID tables, partition pruning, WebHDFS/HttpFS access
+- Hive partition pruning and `where` pushdown to HiveServer2, WebHDFS/HttpFS access
 - Unity Catalog, AWS Glue, S3 Tables
 - Pushdown of the bucket checksums to Athena, Databricks SQL and Trino
 - Predicate and column pushdown for `where`
@@ -296,8 +333,14 @@ make lint      # ruff check + format check
 make test      # unit tests + integration tests on local Iceberg (SQLite catalog), Delta and Hive files
 ```
 
-Integration tests against a real Hive Metastore run when `LAKEDIFF_HMS_URI` is set (CI starts
-`apache/hive:4.0.1`); see the docstring of `tests/test_hive_metastore.py`.
+Integration tests against a real Hive Metastore and HiveServer2 run when `LAKEDIFF_HMS_URI` and
+`LAKEDIFF_HS2_HOST` are set; CI starts both from `tests/docker-compose.hive.yml`:
+
+```bash
+mkdir -p /tmp/lakediff-hms && chmod 777 /tmp/lakediff-hms
+docker compose -f tests/docker-compose.hive.yml up -d
+LAKEDIFF_HMS_URI=thrift://localhost:9083 LAKEDIFF_HS2_HOST=localhost uv run pytest
+```
 
 See [SPEC.md](SPEC.md) for the v0.1 specification.
 

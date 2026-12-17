@@ -166,6 +166,16 @@ catalogs:
     kerberos: true                   # SASL/GSSAPI, uses the current Kerberos ticket (kinit)
     kerberos_service_name: hive      # default
     storage_options: {AWS_ENDPOINT_URL: ..., AWS_REGION: ...}   # for s3/s3a locations
+    read: auto                       # auto | files | hiveserver2
+    hiveserver2:                     # optional; needed for ACID tables, views, other formats
+      host: hs2.example.com
+      port: 10000
+      auth: GSSAPI                   # GSSAPI | LDAP | PLAIN | NOSASL
+      user: ${HS2_USER}              # LDAP/PLAIN
+      password: ${HS2_PASSWORD}
+      use_ssl: true
+      http_path: cliservice          # set to use the HTTP transport (e.g. through Knox)
+      session_config: {hive.txn.manager: org.apache.hadoop.hive.ql.lockmgr.DbTxnManager}
 ```
 
 Reference: `<catalog>.<database>.<table>`. Hive tables are not versioned: pins are rejected and
@@ -182,17 +192,27 @@ the version is reported as `unversioned`, i.e. the data as of read time.
 - Files are listed recursively under each location; names starting with `.` or `_` are ignored.
 - Formats: Parquet, ORC, and text (`LazySimpleSerDe`: `field.delim`/`serialization.format`,
   default `\x01`, `\N` as NULL, values that do not parse become NULL as in Hive). Text tables
-  with complex types, and other formats (Avro, SequenceFile, RCFile, custom SerDes) are rejected.
+  with complex types and other formats (Avro, SequenceFile, RCFile, custom SerDes) are read
+  through HiveServer2.
 - Hive types: tinyint..bigint, boolean, float, double, decimal(p,s), string, varchar(n), char(n)
   (trailing spaces trimmed), date, timestamp (naive), binary, array, map, struct.
 - Filesystems: `file:`, `s3:`/`s3a:`/`s3n:` (via pyarrow S3), `hdfs:` (pyarrow, needs libhdfs
   and a Hadoop classpath on the machine), `gs:`.
-- **Transactional (ACID) tables are rejected** (`transactional=true`, including insert-only):
-  their files cannot be read correctly without the metastore's transaction state.
+- **Reading through HiveServer2.** Transactional (ACID) tables, including insert-only ones,
+  cannot be read correctly from their files without the metastore's transaction state, so they
+  are read with `SELECT <columns> FROM db.table` through HiveServer2 (impyla), which applies
+  updates and deletes. `read: auto` reads files when the table is non-ACID and its format is
+  supported, and uses HiveServer2 otherwise (ACID tables, views, Avro/SequenceFile/custom
+  SerDes); without a `hiveserver2` block those tables are rejected with an explanation.
+  `read: hiveserver2` uses it for every table (e.g. when the files are not reachable);
+  `read: files` never does.
+- Values from HiveServer2 are fetched as strings (complex types as JSON) and converted to the
+  metastore's declared types, the same way for every route. Rows are fetched in batches.
 - Row counts are always scanned: Hive statistics can be stale, especially for external tables.
 
 Tests: unit tests against an in-memory metastore over local files, and integration tests against
-a real HMS (`apache/hive:4.0.1`, run when `LAKEDIFF_HMS_URI` is set; CI starts one).
+a real HMS and HiveServer2 (`apache/hive:4.0.1`, ACID tables created, updated and deleted
+through HiveServer2; run when `LAKEDIFF_HMS_URI` / `LAKEDIFF_HS2_HOST` are set; CI starts them).
 
 ## 10. Non-goals for v0.1
 

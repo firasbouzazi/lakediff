@@ -119,6 +119,29 @@ def _check_no_literal_secrets(where: str, value: Any) -> None:
             _check_no_literal_secrets(f"{where}.{k}", v)
 
 
+_HS2_AUTH = ("GSSAPI", "LDAP", "PLAIN", "NOSASL")
+
+
+def _check_hive_read(name: str, props: dict[str, Any]) -> None:
+    read = str(props.get("read", "auto")).lower()
+    if read not in ("auto", "files", "hiveserver2"):
+        raise ConfigError(f"catalog {name!r}: read must be 'auto', 'files' or 'hiveserver2', got {read!r}")
+    hs2 = props.get("hiveserver2")
+    if hs2 is None:
+        if read == "hiveserver2":
+            raise ConfigError(f"catalog {name!r}: read: hiveserver2 needs a hiveserver2 block")
+        return
+    if not isinstance(hs2, dict) or not hs2.get("host"):
+        raise ConfigError(f"catalog {name!r}: hiveserver2 needs at least a host")
+    auth = str(hs2.get("auth", "PLAIN")).upper()
+    if auth not in _HS2_AUTH:
+        raise ConfigError(
+            f"catalog {name!r}: hiveserver2.auth must be one of {', '.join(_HS2_AUTH)}, got {auth!r}"
+        )
+    if not isinstance(hs2.get("session_config") or {}, dict):
+        raise ConfigError(f"catalog {name!r}: hiveserver2.session_config must be a mapping")
+
+
 def parse_config(data: dict[str, Any] | None) -> Config:
     data = data or {}
     catalogs: dict[str, CatalogConfig] = {}
@@ -135,6 +158,8 @@ def parse_config(data: dict[str, Any] | None) -> Config:
             raise ConfigError(f"catalog {name!r}: format must be 'iceberg', 'delta' or 'hive', got {fmt!r}")
         if fmt == "hive" and not str(props.get("uri", "")).startswith("thrift://"):
             raise ConfigError(f"catalog {name!r}: Hive catalogs need uri: thrift://host:port")
+        if fmt == "hive":
+            _check_hive_read(name, props)
         if fmt == "delta" and props.get("type", "path") != "path":
             raise ConfigError(f"catalog {name!r}: only type 'path' is supported for Delta in v0.1")
         catalogs[name] = CatalogConfig(name=name, format=fmt, properties=props)

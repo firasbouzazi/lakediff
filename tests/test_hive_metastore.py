@@ -1,9 +1,8 @@
 """Integration tests against a real Hive Metastore.
 
-Run with a metastore whose container sees LAKEDIFF_HMS_WAREHOUSE at the same path, e.g.:
+Run with a metastore whose container sees LAKEDIFF_HMS_WAREHOUSE at the same path, started
+with tests/docker-compose.hive.yml:
 
-    docker run -d -p 9083:9083 -e SERVICE_NAME=metastore \\
-        -v /tmp/lakediff-hms:/tmp/lakediff-hms apache/hive:4.0.1
     LAKEDIFF_HMS_URI=thrift://localhost:9083 LAKEDIFF_HMS_WAREHOUSE=/tmp/lakediff-hms \\
         pytest tests/test_hive_metastore.py
 """
@@ -145,11 +144,15 @@ def test_text_table(hms):
 @pytest.mark.parametrize(
     ("name", "params", "message"),
     [
-        ("acid", {"transactional": "true"}, r"transactional \(ACID\)"),
-        ("insert_only", {"transactional": "true", "transactional_properties": "insert_only"}, "insert-only"),
+        ("acid", {"transactional": "true"}, r"transactional \(ACID\).*configure hiveserver2"),
+        (
+            "insert_only",
+            {"transactional": "true", "transactional_properties": "insert_only"},
+            "insert-only.*configure hiveserver2",
+        ),
     ],
 )
-def test_transactional_tables_rejected(hms, name, params, message):
+def test_transactional_tables_need_hiveserver2(hms, name, params, message):
     ms, db, root = hms
     location = root / "managed" / name  # managed tables must live under the managed location
     _create(ms, db, name, _sd(location, "orc", COLUMNS), params=params, table_type="MANAGED_TABLE")

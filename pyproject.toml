@@ -20,6 +20,7 @@ dependencies = [
     "deltalake>=1.7",
     "pyyaml>=6",
     "rich>=13",
+    "impyla>=0.24.0",
 ]
 
 [project.optional-dependencies]

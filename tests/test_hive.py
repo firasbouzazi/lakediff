@@ -191,7 +191,13 @@ def test_compressed_text(metastore, tmp_path):
 @pytest.mark.parametrize(
     ("params", "table_type", "fmt", "columns", "message"),
     [
-        ({"transactional": "true"}, "MANAGED_TABLE", "orc", COLUMNS, "transactional \\(ACID\\)"),
+        (
+            {"transactional": "true"},
+            "MANAGED_TABLE",
+            "orc",
+            COLUMNS,
+            "transactional \\(ACID\\).*configure hiveserver2",
+        ),
         (
             {"transactional": "true", "transactional_properties": "insert_only"},
             "MANAGED_TABLE",
@@ -199,7 +205,7 @@ def test_compressed_text(metastore, tmp_path):
             COLUMNS,
             "insert-only transactional",
         ),
-        ({}, "VIRTUAL_VIEW", "parquet", COLUMNS, "views are not supported"),
+        ({}, "VIRTUAL_VIEW", "parquet", COLUMNS, "view, which has no files; configure hiveserver2"),
         ({"table_type": "ICEBERG"}, "EXTERNAL_TABLE", "parquet", COLUMNS, "format: iceberg"),
         ({"spark.sql.sources.provider": "delta"}, "EXTERNAL_TABLE", "parquet", COLUMNS, "delta:<location>"),
         (
@@ -209,7 +215,7 @@ def test_compressed_text(metastore, tmp_path):
             [("col", "array<string>")],
             "Spark datasource",
         ),
-        ({}, "EXTERNAL_TABLE", "avro", COLUMNS, "unsupported Hive storage"),
+        ({}, "EXTERNAL_TABLE", "avro", COLUMNS, "unsupported Hive storage.*configure hiveserver2"),
     ],
 )
 def test_unsupported_tables(metastore, tmp_path, params, table_type, fmt, columns, message):
@@ -265,3 +271,9 @@ def test_unreachable_metastore():
     config = parse_config({"catalogs": {"hms": {"format": "hive", "uri": "thrift://127.0.0.1:1"}}})
     with pytest.raises(SourceError, match="cannot connect to Hive Metastore"):
         open_table(parse_table_ref("hms.db.t", config))
+
+
+def test_text_binary_is_base64(metastore, tmp_path):
+    (tmp_path / "f").write_text("1\x01aGk=\n2\x01not base64!\n3\x01\\N\n")
+    metastore.add(HiveTable("s", "t", [("id", "int"), ("raw", "binary")], [], storage(tmp_path, "text")))
+    assert _read("cdh.s.t")["raw"].to_pylist() == [b"hi", b"not base64!", None]

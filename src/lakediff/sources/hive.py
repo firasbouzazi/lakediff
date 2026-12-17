@@ -1,8 +1,9 @@
-"""Hive source: tables registered in a Hive Metastore, read from their Parquet/ORC/text files.
+"""Hive source: tables registered in a Hive Metastore, read from their files or HiveServer2.
 
-The metastore schema is authoritative. Each partition is read from its own location and its
-partition values are added as typed columns. Transactional (ACID) tables are rejected: their
-base/delta directories cannot be read correctly without the metastore's transaction state.
+The metastore schema is authoritative. Parquet, ORC and text tables are read from their files:
+each partition from its own location, with its partition values added as typed columns.
+Transactional (ACID) tables, views and other formats are read through HiveServer2: the files of
+an ACID table cannot be read correctly without the metastore's transaction state.
 """
 
 from __future__ import annotations
@@ -23,6 +24,8 @@ import pyarrow.parquet as pq
 from lakediff.config import TableRef, expand_env
 from lakediff.errors import SourceError
 from lakediff.sources import OpenedTable, normalize_schema
+from lakediff.sources.hiveserver2 import read_hiveserver2
+from lakediff.sources.hivevalues import cast_strings
 
 DEFAULT_PARTITION = "__HIVE_DEFAULT_PARTITION__"
 _POSITIONAL_ORC = re.compile(r"^_col\d+$")
@@ -113,10 +116,17 @@ class ThriftMetastore:
             transport.close()
 
     def get_table(self, database: str, table: str) -> HiveTable:
-        from hive_metastore.ttypes import GetTableRequest
+        from hive_metastore.ttypes import ClientCapabilities, ClientCapability, GetTableRequest
 
+        # Without this, Hive 3+ refuses to describe insert-only tables. lakediff never reads the
+        # files of transactional tables itself: they are always read through HiveServer2.
+        request = GetTableRequest(
+            dbName=database,
+            tblName=table,
+            capabilities=ClientCapabilities(values=[ClientCapability.INSERT_ONLY_TABLES]),
+        )
         try:
-            t = self._call("get_table_req", GetTableRequest(dbName=database, tblName=table)).table
+            t = self._call("get_table_req", request).table
         except _NotFoundError:
             raise SourceError(f"Hive table {database}.{table} not found") from None
         return HiveTable(
@@ -261,27 +271,6 @@ def _is_char(hive_type: str) -> bool:
     return hive_type.strip().lower().startswith("char")
 
 
-_DUCKDB_TYPES = {
-    pa.int8(): "TINYINT",
-    pa.int16(): "SMALLINT",
-    pa.int32(): "INTEGER",
-    pa.int64(): "BIGINT",
-    pa.bool_(): "BOOLEAN",
-    pa.float32(): "FLOAT",
-    pa.float64(): "DOUBLE",
-    pa.string(): "VARCHAR",
-    pa.date32(): "DATE",
-    pa.timestamp("us"): "TIMESTAMP",
-    pa.binary(): "BLOB",
-}
-
-
-def _duckdb_type(t: pa.DataType) -> str:
-    if pa.types.is_decimal(t):
-        return f"DECIMAL({t.precision},{t.scale})"
-    return _DUCKDB_TYPES[t]
-
-
 # --- File access ----------------------------------------------------------------------------
 
 
@@ -411,18 +400,15 @@ def _read_text(fs: pafs.FileSystem, path: str, storage: StorageFormat, data_sche
     con.execute(f"CREATE TABLE lines AS SELECT rtrim({split}, chr(13)) AS line FROM content").fetchall()
     literal = "'" + delim.replace("'", "''") + "'"
     null_literal = "'" + null.replace("'", "''") + "'"
-    exprs = []
-    for i, f in enumerate(data_schema):
-        raw = f"nullif(string_split(line, {literal})[{i + 1}], {null_literal})"
-        exprs.append(raw if f.type == pa.string() else f"TRY_CAST({raw} AS {_duckdb_type(f.type)})")
-    sql = f"SELECT {', '.join(f'{e} AS c{i}' for i, e in enumerate(exprs))} FROM lines"
-    relation = con.sql(sql)
+    fields = [
+        f"nullif(string_split(line, {literal})[{i + 1}], {null_literal}) AS c{i}"
+        for i in range(len(data_schema))
+    ]
+    relation = con.sql(f"SELECT {', '.join(fields)} FROM lines")
     fetch = getattr(relation, "to_arrow_table", None) or relation.arrow
-    table = fetch()
+    strings = fetch()
     con.close()
-    return pa.Table.from_arrays(
-        [table.column(i).cast(f.type) for i, f in enumerate(data_schema)], schema=data_schema
-    )
+    return cast_strings(strings, data_schema)
 
 
 def _partition_value(value: str, hive_type: str, column: str) -> pa.Scalar:
@@ -452,6 +438,28 @@ def open_hive(ref: TableRef, metastore: Metastore | None = None) -> OpenedTable:
     metastore = metastore or connect_metastore(props)
     table = metastore.get_table(database, name)
     _check_supported(ref, table)
+    mode = str(props.get("read", "auto")).lower()
+    hs2 = props.get("hiveserver2")
+
+    blocker = _files_blocker(table)
+    partitions: list[HivePartition] = []
+    if blocker is None and table.partition_keys and mode != "hiveserver2":
+        partitions = metastore.get_partitions(database, name)
+        blocker = next((r for r in (_format_blocker(p.storage, table) for p in partitions) if r), None)
+    elif blocker is None and not table.partition_keys:
+        blocker = _format_blocker(table.storage, table)
+    if mode == "hiveserver2" or blocker:
+        if mode == "files":
+            raise SourceError(
+                f"{ref.raw}: {blocker}; it cannot be read with read: files, use read: auto "
+                "with a hiveserver2 block"
+            )
+        if not hs2:
+            raise SourceError(
+                f"{ref.raw}: {blocker}; configure hiveserver2 on catalog {ref.catalog.name!r} "
+                "to read it through HiveServer2"
+            )
+        return _open_through_hiveserver2(ref, table, hs2)
 
     data_columns = [(n.lower(), t) for n, t in table.columns]
     partition_columns = [(n.lower(), t) for n, t in table.partition_keys]
@@ -467,12 +475,10 @@ def open_hive(ref: TableRef, metastore: Metastore | None = None) -> OpenedTable:
                     for (n, t), v in zip(partition_columns, p.values, strict=True)
                 },
             )
-            for p in metastore.get_partitions(database, name)
+            for p in partitions
         ]
     else:
         units = [_Unit(storage=table.storage, partition_values={})]
-    for unit in units:
-        detect_format(unit.storage)  # fail before reading anything
 
     def read(columns: Sequence[str] | None) -> pa.RecordBatchReader:
         wanted = [schema.field(c) for c in columns] if columns else list(schema)
@@ -509,16 +515,58 @@ def open_hive(ref: TableRef, metastore: Metastore | None = None) -> OpenedTable:
     )
 
 
-def _check_supported(ref: TableRef, table: HiveTable) -> None:
-    params = {k.lower(): str(v).lower() for k, v in table.parameters.items()}
+def _open_through_hiveserver2(ref: TableRef, table: HiveTable, hs2: dict[str, Any]) -> OpenedTable:
+    columns = [(n.lower(), t) for n, t in table.columns + table.partition_keys]
+    schema = pa.schema([pa.field(n, parse_hive_type(t)) for n, t in columns])
+    char_columns = {n for n, t in columns if _is_char(t)}
+
+    def read(selected: Sequence[str] | None) -> pa.RecordBatchReader:
+        wanted = pa.schema([schema.field(c) for c in selected]) if selected else schema
+        return read_hiveserver2(hs2, table.database, table.name, wanted, char_columns)
+
+    return OpenedTable(
+        ref=ref,
+        version="unversioned",
+        schema=normalize_schema(schema),
+        metadata_row_count=None,
+        _read=read,
+    )
+
+
+def _params(table: HiveTable) -> dict[str, str]:
+    return {k.lower(): str(v).lower() for k, v in table.parameters.items()}
+
+
+def _files_blocker(table: HiveTable) -> str | None:
+    """Why the table cannot be read from its files, if it cannot."""
+    params = _params(table)
     if params.get("transactional") == "true":
         kind = "insert-only " if params.get("transactional_properties") == "insert_only" else ""
-        raise SourceError(
-            f"{ref.raw}: {kind}transactional (ACID) Hive tables are not supported yet; their files cannot be "
-            "read correctly without the metastore's transaction state"
+        return (
+            f"{kind}transactional (ACID) table, whose files cannot be read correctly without the "
+            "metastore's transaction state"
         )
     if table.table_type.upper() in ("VIRTUAL_VIEW", "MATERIALIZED_VIEW"):
-        raise SourceError(f"{ref.raw}: Hive views are not supported, diff the underlying tables")
+        return "view, which has no files"
+    return None
+
+
+def _format_blocker(storage: StorageFormat, table: HiveTable) -> str | None:
+    """Why files in this storage format cannot be read, if they cannot."""
+    try:
+        fmt = detect_format(storage)
+        if fmt == "text":
+            _text_options(storage)
+            if any(pa.types.is_nested(parse_hive_type(t)) for _, t in table.columns):
+                raise SourceError("text tables with complex types (array, map, struct) are not supported")
+    except SourceError as e:
+        return str(e)
+    return None
+
+
+def _check_supported(ref: TableRef, table: HiveTable) -> None:
+    """Reject tables that lakediff should read through another catalog, whatever the route."""
+    params = _params(table)
     if params.get("table_type") == "iceberg":
         raise SourceError(
             f"{ref.raw}: this is an Iceberg table, use a catalog with format: iceberg, type: hive"

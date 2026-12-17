@@ -1,0 +1,33 @@
+# Hive Metastore and HiveServer2 for the integration tests (tests/test_hive_metastore.py and
+# tests/test_hiveserver2_integration.py):
+#
+#   mkdir -p /tmp/lakediff-hms && chmod 777 /tmp/lakediff-hms
+#   docker compose -f tests/docker-compose.hive.yml up -d
+#   LAKEDIFF_HMS_URI=thrift://localhost:9083 LAKEDIFF_HS2_HOST=localhost uv run pytest
+services:
+  hms:
+    image: apache/hive:4.0.1
+    environment:
+      SERVICE_NAME: metastore
+    ports: ["9083:9083"]
+    volumes:
+      # Same path inside and outside the containers, so table locations resolve on every side.
+      - /tmp/lakediff-hms:/tmp/lakediff-hms
+      - warehouse:/opt/hive/data/warehouse
+  hs2:
+    image: apache/hive:4.0.1
+    depends_on: [hms]
+    environment:
+      SERVICE_NAME: hiveserver2
+      IS_RESUME: "true"
+      # ACID tables need the DbTxnManager in HiveServer2.
+      SERVICE_OPTS: >-
+        -Dhive.metastore.uris=thrift://hms:9083
+        -Dhive.support.concurrency=true
+        -Dhive.txn.manager=org.apache.hadoop.hive.ql.lockmgr.DbTxnManager
+    ports: ["10000:10000"]
+    volumes:
+      - /tmp/lakediff-hms:/tmp/lakediff-hms
+      - warehouse:/opt/hive/data/warehouse
+volumes:
+  warehouse:
