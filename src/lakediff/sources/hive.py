@@ -24,10 +24,10 @@ import pyarrow.parquet as pq
 from lakediff.config import TableRef, expand_env
 from lakediff.errors import SourceError
 from lakediff.sources import OpenedTable, normalize_schema
-from lakediff.sources.hiveserver2 import read_hiveserver2
+from lakediff.sources.hiveserver2 import DEFAULT_PARTITION, partition_predicate, read_hiveserver2
 from lakediff.sources.hivevalues import cast_strings
+from lakediff.sources.pruning import has_partition_terms, select_partitions
 
-DEFAULT_PARTITION = "__HIVE_DEFAULT_PARTITION__"
 _POSITIONAL_ORC = re.compile(r"^_col\d+$")
 
 
@@ -459,7 +459,7 @@ def open_hive(ref: TableRef, metastore: Metastore | None = None) -> OpenedTable:
                 f"{ref.raw}: {blocker}; configure hiveserver2 on catalog {ref.catalog.name!r} "
                 "to read it through HiveServer2"
             )
-        return _open_through_hiveserver2(ref, table, hs2)
+        return _open_through_hiveserver2(ref, table, hs2, metastore)
 
     data_columns = [(n.lower(), t) for n, t in table.columns]
     partition_columns = [(n.lower(), t) for n, t in table.partition_keys]
@@ -480,14 +480,22 @@ def open_hive(ref: TableRef, metastore: Metastore | None = None) -> OpenedTable:
     else:
         units = [_Unit(storage=table.storage, partition_values={})]
 
-    def read(columns: Sequence[str] | None) -> pa.RecordBatchReader:
+    partition_fields = [schema.field(n) for n, _ in partition_columns]
+
+    def read(columns: Sequence[str] | None, where: str | None = None) -> pa.RecordBatchReader:
         wanted = [schema.field(c) for c in columns] if columns else list(schema)
         out_schema = pa.schema(wanted)
         data_schema = pa.schema([f for f in schema if f.name in {n for n, _ in data_columns}])
         wanted_data = pa.schema([f for f in wanted if f.name in data_schema.names])
+        selected = units
+        keep = select_partitions(where, partition_fields, [u.partition_values for u in units])
+        opened.scan_notes.clear()
+        if keep is not None:
+            selected = [units[i] for i in keep]
+            opened.scan_notes.append(_pruned_note(len(selected), len(units)))
 
         def batches() -> Iterator[pa.RecordBatch]:
-            for unit in units:
+            for unit in selected:
                 fmt = detect_format(unit.storage)
                 fs, path = resolve_filesystem(unit.storage.location, storage_options)
                 for file in list_data_files(fs, path):
@@ -506,31 +514,69 @@ def open_hive(ref: TableRef, metastore: Metastore | None = None) -> OpenedTable:
 
         return pa.RecordBatchReader.from_batches(out_schema, batches())
 
-    return OpenedTable(
+    opened = OpenedTable(
         ref=ref,
         version="unversioned",
         schema=normalize_schema(schema),
         metadata_row_count=None,  # Hive statistics can be stale: always count
         _read=read,
     )
+    return opened
 
 
-def _open_through_hiveserver2(ref: TableRef, table: HiveTable, hs2: dict[str, Any]) -> OpenedTable:
+def _pruned_note(read: int, total: int) -> str:
+    return f"read {read:,} of {total:,} partitions (where)"
+
+
+# Above this many matching partitions, HiveServer2 reads the whole table instead of a long filter.
+MAX_PUSHED_PARTITIONS = 1000
+
+
+def _open_through_hiveserver2(
+    ref: TableRef, table: HiveTable, hs2: dict[str, Any], metastore: Metastore
+) -> OpenedTable:
     columns = [(n.lower(), t) for n, t in table.columns + table.partition_keys]
     schema = pa.schema([pa.field(n, parse_hive_type(t)) for n, t in columns])
     char_columns = {n for n, t in columns if _is_char(t)}
+    keys = [(n.lower(), t) for n, t in table.partition_keys]
+    partition_fields = [schema.field(n) for n, _ in keys]
+    partitions: list[HivePartition] = []
 
-    def read(selected: Sequence[str] | None) -> pa.RecordBatchReader:
+    def read(selected: Sequence[str] | None, where: str | None = None) -> pa.RecordBatchReader:
         wanted = pa.schema([schema.field(c) for c in selected]) if selected else schema
-        return read_hiveserver2(hs2, table.database, table.name, wanted, char_columns)
+        opened.scan_notes.clear()
+        condition = None
+        if where and keys and has_partition_terms(where, {n for n, _ in keys}):
+            if not partitions:
+                partitions.extend(metastore.get_partitions(table.database, table.name))
+            values = [
+                {n: _partition_value(v, t, n) for (n, t), v in zip(keys, p.values, strict=True)}
+                for p in partitions
+            ]
+            keep = select_partitions(where, partition_fields, values)
+            if keep is not None and len(keep) > MAX_PUSHED_PARTITIONS:
+                opened.scan_notes.append(
+                    f"{len(keep):,} of {len(partitions):,} partitions match where, more than "
+                    f"{MAX_PUSHED_PARTITIONS:,}: read the whole table"
+                )
+            elif keep is not None:
+                opened.scan_notes.append(_pruned_note(len(keep), len(partitions)))
+                if not keep:
+                    return pa.RecordBatchReader.from_batches(wanted, iter(()))
+                if len(keep) < len(partitions):
+                    condition = partition_predicate(keys, [partitions[i].values for i in keep])
+        return read_hiveserver2(
+            hs2, table.database, table.name, wanted, char_columns, condition, {n for n, _ in keys}
+        )
 
-    return OpenedTable(
+    opened = OpenedTable(
         ref=ref,
         version="unversioned",
         schema=normalize_schema(schema),
         metadata_row_count=None,
         _read=read,
     )
+    return opened
 
 
 def _params(table: HiveTable) -> dict[str, str]:

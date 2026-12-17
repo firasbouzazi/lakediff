@@ -41,7 +41,7 @@ def open_delta(ref: TableRef) -> OpenedTable:
     else:
         row_count = None
 
-    def read(columns: Sequence[str] | None) -> pa.RecordBatchReader:
+    def read(columns: Sequence[str] | None, where: str | None = None) -> pa.RecordBatchReader:
         try:
             return pa.RecordBatchReader.from_stream(dt.scan(columns=list(columns) if columns else None))
         except Exception as e:

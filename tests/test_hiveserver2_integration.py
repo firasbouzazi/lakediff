@@ -198,3 +198,34 @@ def test_read_mode_hiveserver2_for_a_plain_table(hs2):
     )
     t = _read(f"hms.{db}.ext", read="hiveserver2")
     assert sorted(t.to_pylist(), key=lambda r: r["id"]) == [{"id": 1, "p": 7}, {"id": 2, "p": 7}]
+
+
+def test_partition_pruning_through_hiveserver2(hs2):
+    cursor, db = hs2
+    _run(
+        cursor,
+        "SET hive.exec.dynamic.partition.mode=nonstrict",
+        "CREATE TABLE parts (id INT) PARTITIONED BY (y INT, name STRING) "
+        "STORED AS ORC TBLPROPERTIES ('transactional'='true')",
+        "INSERT INTO parts PARTITION (y, name) VALUES "
+        # HiveQL escapes with backslashes: 'it\\'s' is it's ('it''s' would be "its").
+        "(1, 2024, 'it\\'s'), (2, 2024, 'a\\\\b'), (3, 2023, 'x'), (4, 2024, NULL)",
+        "DELETE FROM parts WHERE id = 3",
+    )
+    table = open_table(parse_table_ref(f"hms.{db}.parts", _config()))
+
+    def ids(where: str) -> list[int]:
+        rows = table.read(where=where).read_all().to_pylist()
+        return sorted(r["id"] for r in rows)  # the engine applies where itself; ids show what was read
+
+    assert ids("y = 2024") == [1, 2, 4]
+    assert table.scan_notes == ["read 3 of 4 partitions (where)"]
+    assert ids("y = 2024 AND name <> 'zzz'") == [1, 2]  # NULL <> 'zzz' is not TRUE
+    assert table.scan_notes == ["read 2 of 4 partitions (where)"]
+    assert ids("name IN ('it''s', 'a\\b')") == [1, 2]
+    assert table.scan_notes == ["read 2 of 4 partitions (where)"]
+    assert ids("name IS NULL") == [4]
+    rows = {r["id"]: r for r in table.read().read_all().to_pylist()}
+    assert (rows[1]["name"], rows[2]["name"], rows[4]["name"]) == ("it's", "a\\b", None)
+    assert ids("y = 2023") == []  # partition left, rows deleted
+    assert table.scan_notes == ["read 1 of 4 partitions (where)"]

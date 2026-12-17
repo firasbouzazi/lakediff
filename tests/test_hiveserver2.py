@@ -315,3 +315,68 @@ def test_auto_uses_hiveserver2_for_text_files_it_cannot_parse(
     server.rows = [('["a"]',)] if columns[0][1] != "string" else [("a",)]
     assert _open(hiveserver2=HS2).read().read_all().num_rows == 1
     assert len(server.queries) == 1
+
+
+def _partitioned_acid(metastore, tmp_path, keys, values):
+    columns = [("id", "int")]
+    metastore.add(
+        HiveTable("s", "t", columns, keys, storage(tmp_path, "orc"), "MANAGED_TABLE", ACID),
+        [HivePartition(list(v), storage(tmp_path / str(i), "orc")) for i, v in enumerate(values)],
+    )
+
+
+def test_where_on_partitions_is_sent_to_hiveserver2(metastore, server, tmp_path):
+    days = ["2024-01-01", "2024-01-02", "2024-01-03", hive.DEFAULT_PARTITION]
+    _partitioned_acid(metastore, tmp_path, [("dt", "string")], [[d] for d in days])
+    server.rows = [(1, "2024-01-02"), (2, hive.DEFAULT_PARTITION)]
+    t = _open(hiveserver2=HS2)
+    assert t.read().read_all()["dt"].to_pylist() == ["2024-01-02", None]  # as from files
+    t.read(where="(dt >= '2024-01-02' OR dt IS NULL) AND id > 0").read_all()
+    assert server.queries[-1][0] == (
+        "SELECT `id`, `dt` FROM `s`.`t` WHERE (`dt` IN ('2024-01-02', '2024-01-03') "
+        "OR (`dt` IS NULL OR `dt` = '__HIVE_DEFAULT_PARTITION__'))"
+    )
+    assert t.scan_notes == ["read 3 of 4 partitions (where)"]
+
+    t.read(where="dt = '2024-01-01'").read_all()
+    assert server.queries[-1][0].endswith("WHERE `dt` IN ('2024-01-01')")
+    t.read(where="dt LIKE '2024%' OR dt IS NULL").read_all()  # every partition: no filter
+    assert server.queries[-1][0] == "SELECT `id`, `dt` FROM `s`.`t`"
+    assert t.scan_notes == ["read 4 of 4 partitions (where)"]
+
+    count = len(server.queries)
+    assert t.read(where="dt = '1999-01-01'").read_all().num_rows == 0
+    assert len(server.queries) == count  # nothing to read: no query
+    assert t.scan_notes == ["read 0 of 4 partitions (where)"]
+
+
+def test_multi_key_partitions_and_literals(metastore, server, tmp_path):
+    keys = [("y", "int"), ("name", "string"), ("ok", "boolean")]
+    values = [["2024", "it's", "true"], ["2024", "a\\b", "false"], ["2023", "x", "true"]]
+    _partitioned_acid(metastore, tmp_path, keys, values)
+    t = _open(hiveserver2=HS2)
+    t.read(where="y = 2024").read_all()
+    assert server.queries[-1][0].endswith(
+        "WHERE ((`y` = 2024 AND `name` = 'it\\'s' AND `ok` = true) "
+        "OR (`y` = 2024 AND `name` = 'a\\\\b' AND `ok` = false))"
+    )
+
+
+def test_where_without_partition_terms_does_not_list_partitions(metastore, server, tmp_path):
+    _partitioned_acid(metastore, tmp_path, [("dt", "string")], [["a"]])
+    metastore.partitions[("s", "t")] = None  # would fail if listed
+    t = _open(hiveserver2=HS2)
+    t.read(where="id > 1 OR dt = 'a'").read_all()
+    assert server.queries[-1][0] == "SELECT `id`, `dt` FROM `s`.`t`"
+    assert t.scan_notes == []
+
+
+def test_too_many_partitions_reads_the_whole_table(metastore, server, tmp_path, monkeypatch):
+    monkeypatch.setattr(hive, "MAX_PUSHED_PARTITIONS", 2)
+    _partitioned_acid(metastore, tmp_path, [("p", "int")], [[str(i)] for i in range(5)])
+    t = _open(hiveserver2=HS2)
+    t.read(where="p < 3").read_all()
+    assert server.queries[-1][0] == "SELECT `id`, `p` FROM `s`.`t`"
+    assert t.scan_notes == ["3 of 5 partitions match where, more than 2: read the whole table"]
+    t.read(where="p < 2").read_all()
+    assert server.queries[-1][0].endswith("WHERE `p` IN (0, 1)")

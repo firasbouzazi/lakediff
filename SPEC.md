@@ -49,7 +49,9 @@ The Arrow streams are registered in an in-process DuckDB connection. Data is rea
 (no export, no staging copy) but it does travel to the machine running lakediff; pushdown
 of the hashing step to remote engines is on the roadmap.
 
-`where:` (optional SQL predicate) is applied in DuckDB to both sides.
+`where:` (optional SQL predicate) is applied in DuckDB to both sides. Sources may use it to skip
+data that cannot match (Hive partition pruning, section 9); the predicate is still applied to
+every row read, so skipping never changes the result.
 
 ## 4. Checks (cheapest first)
 
@@ -209,6 +211,20 @@ the version is reported as `unversioned`, i.e. the data as of read time.
 - Values from HiveServer2 are fetched as strings (complex types as JSON) and converted to the
   metastore's declared types, the same way for every route. Rows are fetched in batches.
 - Row counts are always scanned: Hive statistics can be stale, especially for external tables.
+- **Partition pruning.** `where` is parsed by DuckDB (`json_serialize_sql`) and split on its
+  top-level `AND`. Terms that reference partition columns only (no subqueries, no volatile
+  functions such as `random()`) are constant within a partition: they are evaluated in DuckDB on
+  each partition's typed values (time zone UTC, as the engine), and a partition where they are
+  not TRUE is skipped, since the row filter would drop all its rows. Other terms are left to the
+  row filter. If the terms cannot be evaluated (e.g. a type error), nothing is pruned and the row
+  filter reports the error. Files: only the matching partitions are listed and read.
+  HiveServer2: the matching partitions are sent as `WHERE` built from their metastore values
+  (`IN (...)` for one key, `OR` of `AND`s for several; a default partition as
+  `col IS NULL OR col = '__HIVE_DEFAULT_PARTITION__'`); none matching means no query; more than
+  1,000 means no filter. Partitions are only listed for HiveServer2 when `where` has such terms.
+  The report notes per side `read N of M partitions (where)`.
+- HiveServer2 returns the default partition of a string partition column as the
+  `__HIVE_DEFAULT_PARTITION__` marker; it is read as NULL, as from files.
 
 Tests: unit tests against an in-memory metastore over local files, and integration tests against
 a real HMS and HiveServer2 (`apache/hive:4.0.1`, ACID tables created, updated and deleted

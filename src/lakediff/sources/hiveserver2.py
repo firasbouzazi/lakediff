@@ -7,6 +7,7 @@ to the metastore's declared types, the same way as values parsed from text files
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -51,17 +52,66 @@ def build_select(database: str, table: str, columns: list[str]) -> str:
     return f"SELECT {', '.join(_ident(c) for c in columns)} FROM {_ident(database)}.{_ident(table)}"
 
 
+_NUMERIC = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
+_NUMERIC_TYPES = ("tinyint", "smallint", "int", "integer", "bigint", "float", "double", "decimal")
+DEFAULT_PARTITION = "__HIVE_DEFAULT_PARTITION__"
+
+
+def _hive_literal(value: str, hive_type: str) -> str:
+    base = hive_type.strip().lower()
+    if base.startswith(_NUMERIC_TYPES) and _NUMERIC.match(value):
+        return value
+    if base == "boolean" and value.lower() in ("true", "false"):
+        return value.lower()
+    # Hive string literals use backslash escapes.
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _default_partition(name: str) -> str:
+    # HiveServer2 returns the default partition of a string column as the marker itself, so
+    # `IS NULL` alone does not select it; other types read as NULL.
+    return f"({_ident(name)} IS NULL OR {_ident(name)} = '{DEFAULT_PARTITION}')"
+
+
+def _key_condition(name: str, hive_type: str, value: str) -> str:
+    if value == DEFAULT_PARTITION:
+        return _default_partition(name)
+    return f"{_ident(name)} = {_hive_literal(value, hive_type)}"
+
+
+def partition_predicate(keys: list[tuple[str, str]], partitions: list[list[str]]) -> str:
+    """HiveQL condition selecting exactly these partitions, built from their metastore values."""
+    if len(keys) == 1:
+        (name, hive_type) = keys[0]
+        values = [p[0] for p in partitions]
+        literals = [_hive_literal(v, hive_type) for v in values if v != DEFAULT_PARTITION]
+        terms = [f"{_ident(name)} IN ({', '.join(literals)})"] if literals else []
+        if DEFAULT_PARTITION in values:
+            terms.append(_default_partition(name))
+        return terms[0] if len(terms) == 1 else "(" + " OR ".join(terms) + ")"
+    rows = [
+        "(" + " AND ".join(_key_condition(n, t, v) for (n, t), v in zip(keys, p, strict=True)) + ")"
+        for p in partitions
+    ]
+    return "(" + " OR ".join(rows) + ")"
+
+
 def read_hiveserver2(
     cfg: dict[str, Any],
     database: str,
     table: str,
     schema: pa.Schema,
     char_columns: set[str],
+    condition: str | None = None,
+    partition_columns: set[str] | None = None,
 ) -> pa.RecordBatchReader:
-    """Stream ``SELECT <schema columns> FROM database.table`` as batches of ``schema``."""
+    """Stream ``SELECT <schema columns> FROM database.table [WHERE condition]`` as ``schema``."""
     batch_size = int(cfg.get("batch_size", DEFAULT_BATCH_SIZE))
     session = {str(k): str(v) for k, v in (cfg.get("session_config") or {}).items()}
     sql = build_select(database, table, schema.names)
+    if condition:
+        sql += f" WHERE {condition}"
+    markers = [i for i, name in enumerate(schema.names) if name in (partition_columns or set())]
 
     def batches() -> Iterator[pa.RecordBatch]:
         conn = connect_hiveserver2(cfg)
@@ -70,7 +120,10 @@ def read_hiveserver2(
             try:
                 cursor.execute(sql)
                 while rows := cursor.fetchmany(batch_size):
-                    table = convert_columns([[r[i] for r in rows] for i in range(len(schema))], schema)
+                    columns = [[r[i] for r in rows] for i in range(len(schema))]
+                    for i in markers:  # the default partition is NULL, as when reading files
+                        columns[i] = [None if v == DEFAULT_PARTITION else v for v in columns[i]]
+                    table = convert_columns(columns, schema)
                     for name in char_columns & set(schema.names):
                         i = schema.get_field_index(name)
                         table = table.set_column(i, schema.field(i), pc.utf8_rtrim(table[name], " "))

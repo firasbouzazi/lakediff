@@ -289,10 +289,29 @@ Reading from files:
   subdirectories such as `HIVE_UNION_SUBDIR_1` are read.
 - Row counts are always scanned: Hive statistics can be stale.
 
+Partition pruning: with `where`, lakediff reads only the partitions that can hold matching rows,
+on both routes, and the report says so (`left: read 2 of 30 partitions (where)`). The terms of
+`where` joined by a top-level `AND` that use partition columns only are evaluated on each
+partition's values; any other term (on data columns, or an `OR` mixing both) is left to the row
+filter, so pruning never changes the result:
+
+With partition columns `dt` and `country`:
+
+| `where` | used to prune |
+|---|---|
+| `dt >= '2024-01-01' AND amount > 0` | `dt >= '2024-01-01'` |
+| `dt = '2024-01-01' OR amount > 0` | nothing: every partition is read |
+| `country IN ('FR', 'DE') AND dt LIKE '2024-%'` | both terms |
+
+Through HiveServer2 the matching partitions are sent as a `WHERE` built from their values (your
+predicate is not translated to HiveQL); above 1,000 partitions the whole table is read.
+
 Reading through HiveServer2:
 
 - Values are fetched as text (complex types as JSON) and converted to the metastore's declared
-  types with the same rules as text files, so both routes give identical results.
+  types with the same rules as text files, so both routes give identical results. HiveServer2
+  returns the default partition of a string column as `__HIVE_DEFAULT_PARTITION__`; lakediff
+  reads it as NULL, as from files.
 - Rows are fetched in batches of 10,000 (`batch_size:` in the `hiveserver2` block). The whole
   table goes over the HiveServer2 connection, which is slower than reading files: use it for the
   tables that need it.
@@ -305,17 +324,18 @@ Reading through HiveServer2:
 - Hive ACID tables, views and formats other than Parquet, ORC and text need HiveServer2. Not
   supported from files: text tables with complex types or `escape.delim` (read them through
   HiveServer2). Not supported at all: Spark datasource tables without a Hive-compatible schema.
-- Hive partitions are not pruned by `where` yet, and `where` is not sent to HiveServer2: every
-  partition is read.
 - Nested types are compared as values; type changes inside them are not classified.
-- `where` is applied after reading, not pushed down to the readers.
+- `where` is applied after reading. Only Hive tables skip data with it (partition pruning);
+  Iceberg and Delta tables are read in full.
+- Hive partitions are listed in full from the metastore before pruning, which can take a while
+  for tables with hundreds of thousands of partitions.
 
 ## Roadmap
 
-- Hive partition pruning and `where` pushdown to HiveServer2, WebHDFS/HttpFS access
+- WebHDFS/HttpFS access for Hive files
 - Unity Catalog, AWS Glue, S3 Tables
 - Pushdown of the bucket checksums to Athena, Databricks SQL and Trino
-- Predicate and column pushdown for `where`
+- `where` pushdown to Iceberg and Delta (file skipping)
 - Airflow operator and a GitHub Action
 - HTML report
 

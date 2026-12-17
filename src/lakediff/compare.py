@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
 import duckdb
@@ -134,15 +134,26 @@ class Engine:
 
     def load(self, side: str, table: OpenedTable, columns: Sequence[str], where: str | None) -> None:
         read_cols = list(dict.fromkeys([*columns, *_where_columns(where, table.schema)]))
-        reader = table.read(read_cols)
+        reader = table.read(read_cols, where)
+        failures: list[Exception] = []
+
+        def batches() -> Iterator[pa.RecordBatch]:
+            try:
+                yield from reader
+            except Exception as e:  # DuckDB would wrap it in its own exception: keep the original
+                failures.append(e)
+                raise
+
         src = f"{side}_src"
-        self.con.register(src, reader)
+        self.con.register(src, pa.RecordBatchReader.from_batches(reader.schema, batches()))
         select = ", ".join(q(c) for c in columns)
         predicate = f" WHERE {where}" if where else ""
         try:
             self.run(f"CREATE TABLE {side} AS SELECT {select} FROM {src}{predicate}")
-        except duckdb.ProgrammingError as e:  # parser, binder and catalog errors
-            if not where:
+        except duckdb.Error as e:
+            if failures:
+                raise failures[0] from None
+            if not where or not isinstance(e, duckdb.ProgrammingError):  # parser, binder, catalog
                 raise
             raise ConfigError(f"invalid where predicate {where!r}: {e}") from e
         finally:
@@ -410,6 +421,7 @@ def diff(
     engine = Engine()
     engine.load("l", lt, [c.name for c in schema.columns], where)
     engine.load("r", rt, [c.right_name for c in schema.columns], where)
+    result.notes = [f"left: {n}" for n in lt.scan_notes] + [f"right: {n}" for n in rt.scan_notes]
     if result.counts is None:
         result.counts = CountResult(engine.count("l"), engine.count("r"), "scan")
 

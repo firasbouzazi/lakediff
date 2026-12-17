@@ -86,6 +86,7 @@ class DiffResult:
     profiles: list[ColumnProfile] = field(default_factory=list)
     mismatches: pa.Table | None = None
     name: str | None = None
+    notes: list[str] = field(default_factory=list)  # e.g. "left: read 2 of 30 partitions (where)"
 
     @property
     def data_identical(self) -> bool:
@@ -170,6 +171,7 @@ def build_report(r: DiffResult) -> list[ReportLine]:
             out.append(
                 ReportLine(DIFF, f"{c.left:,} vs {c.right:,} rows ({c.right - c.left:+,}, {c.source})")
             )
+    out += [ReportLine(None, note) for note in r.notes]
 
     if r.buckets:
         b = r.buckets
@@ -241,6 +243,7 @@ def render_dict(r: DiffResult) -> dict[str, Any]:
                 "excluded": r.schema.excluded,
             },
             "counts": vars(r.counts) if r.counts else None,
+            "notes": r.notes,
             "buckets": vars(r.buckets) if r.buckets else None,
             "rows": {
                 "only_left": r.only_left,

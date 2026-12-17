@@ -49,7 +49,7 @@ def open_iceberg(ref: TableRef) -> OpenedTable:
     if snapshot is None:  # table created but never written
         schema = schema_to_pyarrow(table.schema(), include_field_ids=False)
 
-        def read_empty(columns: Sequence[str] | None) -> pa.RecordBatchReader:
+        def read_empty(columns: Sequence[str] | None, where: str | None = None) -> pa.RecordBatchReader:
             projected = pa.schema([schema.field(c) for c in columns]) if columns else schema
             return pa.RecordBatchReader.from_batches(projected, [])
 
@@ -73,7 +73,7 @@ def open_iceberg(ref: TableRef) -> OpenedTable:
     exact = all(not t.delete_files for t in tasks)
     row_count = sum(t.file.record_count for t in tasks) if exact else None
 
-    def read(columns: Sequence[str] | None) -> pa.RecordBatchReader:
+    def read(columns: Sequence[str] | None, where: str | None = None) -> pa.RecordBatchReader:
         fields = tuple(columns) if columns else ("*",)
         try:
             return table.scan(snapshot_id=snapshot_id, selected_fields=fields).to_arrow_batch_reader()
