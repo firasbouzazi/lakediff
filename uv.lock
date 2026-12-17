@@ -393,7 +393,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "deltalake", specifier = ">=1.7" },
-    { name = "duckdb", specifier = ">=1.1" },
+    { name = "duckdb", specifier = ">=1.3" },
     { name = "pyarrow", specifier = ">=16" },
     { name = "pyiceberg", extras = ["pyarrow"], specifier = ">=0.9" },
     { name = "pyiceberg", extras = ["sql-sqlite"], marker = "extra == 'sql-catalog'", specifier = ">=0.9" },

@@ -11,8 +11,8 @@ import pyarrow as pa
 
 from lakediff.config import CheckSpec, Config, load_config, parse_table_ref
 from lakediff.errors import ConfigError
-from lakediff.normalize import Rules, classify_types
-from lakediff.report import ColumnComparison, CountResult, DiffResult, SchemaResult
+from lakediff.normalize import INCOMPATIBLE, Rules, classify_types, differs_expr, hash_expr, normalize_expr
+from lakediff.report import BucketResult, ColumnComparison, CountResult, DiffResult, SchemaResult
 from lakediff.sources import OpenedTable, open_table
 
 
@@ -94,10 +94,25 @@ def _where_columns(where: str | None, schema: pa.Schema) -> list[str]:
 
 
 class Engine:
-    """In-process DuckDB holding one materialized copy of each side's compared columns."""
+    """In-process DuckDB running the checksum and row-level steps.
+
+    Tables: ``l``/``r`` raw compared columns; ``lv``/``rv`` normalized values plus ``__bucket``
+    and ``__h`` (row hash); ``mm`` mismatched buckets; ``dups`` duplicate keys and ``rowdiff``
+    rows that differ, both restricted to mismatched buckets.
+    """
 
     def __init__(self) -> None:
         self.con = duckdb.connect()
+
+    def run(self, query: str) -> None:
+        self.con.execute(query).fetchall()
+
+    def sql(self, query: str) -> list[tuple]:
+        return self.con.execute(query).fetchall()
+
+    def scalar(self, query: str) -> int:
+        rows = self.con.execute(query).fetchall()
+        return int(rows[0][0]) if rows and rows[0][0] is not None else 0
 
     def load(self, side: str, table: OpenedTable, columns: Sequence[str], where: str | None) -> None:
         read_cols = list(dict.fromkeys([*columns, *_where_columns(where, table.schema)]))
@@ -107,13 +122,142 @@ class Engine:
         select = ", ".join(q(c) for c in columns)
         predicate = f" WHERE {where}" if where else ""
         try:
-            self.con.execute(f"CREATE TABLE {side} AS SELECT {select} FROM {src}{predicate}")
+            self.run(f"CREATE TABLE {side} AS SELECT {select} FROM {src}{predicate}")
         finally:
             self.con.unregister(src)
 
+    def arrow(self, query: str) -> pa.Table:
+        relation = self.con.sql(query)
+        # DuckDB 2.x names it to_arrow_table; 1.x relations use arrow().
+        fetch = getattr(relation, "to_arrow_table", None) or relation.arrow
+        return fetch()
+
     def count(self, side: str) -> int:
-        row = self.con.execute(f"SELECT count(*) FROM {side}").fetchone()
-        return int(row[0]) if row else 0
+        return self.scalar(f"SELECT count(*) FROM {side}")
+
+    def _types(self, relation: str) -> list[str]:
+        return [row[1] for row in self.sql(f"DESCRIBE {relation}")]
+
+    def prepare(
+        self, cols: Sequence[ColumnComparison], key: Sequence[str], buckets: int, rules: Rules
+    ) -> None:
+        """Normalize both sides, cast to common types, and add bucket and row hash columns."""
+        l_types, r_types = self._types("l"), self._types("r")
+        for side, types, names in (
+            ("l", l_types, [c.name for c in cols]),
+            ("r", r_types, [c.right_name for c in cols]),
+        ):
+            exprs = [
+                f"{normalize_expr(q(n), t, rules)} AS c{i}"
+                for i, (n, t) in enumerate(zip(names, types, strict=True))
+            ]
+            self.run(f"CREATE VIEW {side}n AS SELECT {', '.join(exprs)} FROM {side}")
+        unified = self._types("(SELECT * FROM ln UNION ALL SELECT * FROM rn)")
+        self.types = [
+            "VARCHAR" if c.status == INCOMPATIBLE else t for c, t in zip(cols, unified, strict=True)
+        ]
+        key_idx = [next(i for i, c in enumerate(cols) if c.name == k) for k in key]
+        self.cols, self.key_idx, self.rules = list(cols), key_idx, rules
+        cast = ", ".join(f"CAST(c{i} AS {t}) AS c{i}" for i, t in enumerate(self.types))
+        key_hash = f"hash({', '.join(f'c{i}' for i in key_idx)})"
+        row_hash = "hash(" + ", ".join(hash_expr(f"c{i}", t, rules) for i, t in enumerate(self.types)) + ")"
+        for side in ("l", "r"):
+            self.run(f"CREATE TABLE {side}c AS SELECT {cast} FROM {side}n")
+            self.run(
+                f"CREATE TABLE {side}v AS "
+                f"SELECT *, {key_hash} % {buckets} AS __bucket, {row_hash} AS __h FROM {side}c"
+            )
+            self.run(f"DROP TABLE {side}c")
+
+    def compare_buckets(self) -> int:
+        """Per bucket: row count and sum of row hashes. Returns the number of mismatched buckets."""
+        agg = "SELECT __bucket AS b, count(*) AS n, sum(__h::HUGEINT) AS s FROM {} GROUP BY 1"
+        self.run(
+            f"""CREATE TABLE mm AS
+            SELECT coalesce(a.b, z.b) AS bucket
+            FROM ({agg.format("lv")}) a FULL JOIN ({agg.format("rv")}) z ON a.b = z.b
+            WHERE a.n IS DISTINCT FROM z.n OR a.s IS DISTINCT FROM z.s"""
+        )
+        return self.count("mm")
+
+    def diff_rows(self) -> None:
+        """Row-level diff restricted to mismatched buckets."""
+        keys = [f"c{i}" for i in self.key_idx]
+        key_list = ", ".join(keys)
+        same_key = " AND ".join(f"a.{k} IS NOT DISTINCT FROM z.{k}" for k in keys)
+        for side in ("l", "r"):
+            self.run(
+                f"CREATE TABLE {side}s AS SELECT * FROM {side}v WHERE __bucket IN (SELECT bucket FROM mm)"
+            )
+        self.run(
+            f"""CREATE TABLE dups AS
+            SELECT {", ".join(f"coalesce(a.{k}, z.{k}) AS {k}" for k in keys)},
+                   coalesce(a.n, 0) AS left_rows, coalesce(z.n, 0) AS right_rows
+            FROM (SELECT {key_list}, count(*) AS n FROM ls GROUP BY ALL) a
+            FULL JOIN (SELECT {key_list}, count(*) AS n FROM rs GROUP BY ALL) z ON {same_key}
+            WHERE a.n > 1 OR z.n > 1"""
+        )
+        not_dup = f"NOT EXISTS (SELECT 1 FROM dups z WHERE {same_key})"
+        n = len(self.cols)
+        differs = [
+            f"CASE WHEN {differs_expr(f'l.c{i}', f'r.c{i}', t, self.rules)} THEN {i} END"
+            for i, t in enumerate(self.types)
+            if i not in self.key_idx
+        ]
+        changed = (
+            f"list_filter([{', '.join(differs)}]::INTEGER[], lambda x: x IS NOT NULL)"
+            if differs
+            else "[]::INTEGER[]"
+        )
+        self.run(
+            f"""CREATE TABLE rowdiff AS
+            WITH l AS (SELECT * FROM ls a WHERE {not_dup}), r AS (SELECT * FROM rs a WHERE {not_dup}),
+            j AS (
+                SELECT {", ".join(f"coalesce(l.{k}, r.{k}) AS {k}" for k in keys)},
+                       l.__h IS NOT NULL AS has_l, r.__h IS NOT NULL AS has_r,
+                       CASE WHEN l.__h IS NOT NULL AND r.__h IS NOT NULL AND l.__h <> r.__h
+                            THEN {changed} END AS changed_idx,
+                       {", ".join(f"l.c{i} AS l{i}, r.c{i} AS r{i}" for i in range(n))}
+                FROM l FULL JOIN r ON {" AND ".join(f"l.{k} IS NOT DISTINCT FROM r.{k}" for k in keys)}
+                WHERE l.__h IS NULL OR r.__h IS NULL OR l.__h <> r.__h
+            )
+            SELECT *, CASE WHEN NOT has_r THEN 'only_left' WHEN NOT has_l THEN 'only_right'
+                           ELSE 'changed' END AS kind
+            FROM j WHERE NOT (has_l AND has_r) OR len(changed_idx) > 0"""
+        )
+
+    def row_counts(self) -> dict[str, int]:
+        counts = {k: 0 for k in ("only_left", "only_right", "changed")}
+        counts.update({kind: int(n) for kind, n in self.sql("SELECT kind, count(*) FROM rowdiff GROUP BY 1")})
+        counts["duplicate_keys"] = self.count("dups")
+        return counts
+
+    def mismatches(self, max_rows: int) -> pa.Table:
+        """Up to ``max_rows`` differing rows, keyed by the original (left) column names."""
+        names = [c.name for c in self.cols]
+        key_out = ", ".join(f"c{i} AS {q(names[i])}" for i in self.key_idx)
+        name_list = "[" + ", ".join(_sql_str(nm) for nm in names) + "]"
+
+        def struct(prefix: str) -> str:
+            return "{" + ", ".join(f"{_sql_str(nm)}: {prefix}{i}" for i, nm in enumerate(names)) + "}"
+
+        query = f"""
+            SELECT * FROM (
+                SELECT {key_out}, kind,
+                       list_transform(changed_idx, lambda x: {name_list}[x + 1]) AS changed_columns,
+                       has_l::INTEGER AS left_rows, has_r::INTEGER AS right_rows,
+                       CASE WHEN has_l THEN {struct("l")} END AS "left",
+                       CASE WHEN has_r THEN {struct("r")} END AS "right"
+                FROM rowdiff
+                UNION ALL BY NAME
+                SELECT {key_out}, 'duplicate_key' AS kind, left_rows, right_rows FROM dups
+            ) ORDER BY kind, {", ".join(q(names[i]) for i in self.key_idx)}
+            LIMIT {int(max_rows)}"""
+        return self.arrow(query)
+
+
+def _sql_str(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
 
 
 def diff(
@@ -163,6 +307,19 @@ def diff(
     engine.load("r", rt, [c.right_name for c in schema.columns], where)
     if result.counts is None:
         result.counts = CountResult(engine.count("l"), engine.count("r"), "scan")
+
+    engine.prepare(schema.columns, result.key, buckets, rules)
+    result.buckets = BucketResult(total=buckets, mismatched=engine.compare_buckets())
+    if result.buckets.mismatched == 0:
+        return result
+
+    engine.diff_rows()
+    counts = engine.row_counts()
+    result.only_left = counts["only_left"]
+    result.only_right = counts["only_right"]
+    result.changed = counts["changed"]
+    result.duplicate_keys = counts["duplicate_keys"]
+    result.mismatches = engine.mismatches(max_rows)
     return result
 
 

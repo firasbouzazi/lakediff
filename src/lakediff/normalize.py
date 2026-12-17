@@ -113,3 +113,21 @@ def classify_types(left: pa.DataType, right: pa.DataType) -> str:
 
 def _is_numeric(t: pa.DataType) -> bool:
     return pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_decimal(t)
+
+
+# --- SQL expressions (DuckDB) -------------------------------------------------------------
+
+
+def normalize_expr(col: str, duck_type: str, rules: Rules) -> str:
+    """SQL expression normalizing one side's column before it is cast to the common type."""
+    return col
+
+
+def hash_expr(col: str, duck_type: str, rules: Rules) -> str:
+    """SQL expression fed to the row hash for an already normalized and cast column."""
+    return col
+
+
+def differs_expr(left: str, right: str, duck_type: str, rules: Rules) -> str:
+    """SQL predicate: true when two normalized values count as different."""
+    return f"({left} IS DISTINCT FROM {right})"
