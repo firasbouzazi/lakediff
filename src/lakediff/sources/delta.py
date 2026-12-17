@@ -9,6 +9,7 @@ import pyarrow as pa
 from lakediff.config import TableRef, expand_env
 from lakediff.errors import SourceError
 from lakediff.sources import OpenedTable, normalize_schema
+from lakediff.sources.pushdown import build_pushdown, to_datafusion
 
 
 def open_delta(ref: TableRef) -> OpenedTable:
@@ -46,15 +47,26 @@ def open_delta_location(ref: TableRef, path: str, storage_options: dict[str, str
         row_count = None
 
     def read(columns: Sequence[str] | None, where: str | None = None) -> pa.RecordBatchReader:
+        selected = list(columns) if columns else None
+        opened.scan_notes.clear()
+        pushdown = build_pushdown(where, schema)
+        if pushdown is not None:
+            try:
+                stream = dt.scan(columns=selected, predicate=to_datafusion(pushdown))
+                opened.scan_notes.append(f"where pushed to the Delta scan: {pushdown.sql}")
+                return pa.RecordBatchReader.from_stream(stream)
+            except Exception as e:  # the row filter still applies: read everything instead
+                opened.scan_notes.append(f"where not pushed to the Delta scan ({e})")
         try:
-            return pa.RecordBatchReader.from_stream(dt.scan(columns=list(columns) if columns else None))
+            return pa.RecordBatchReader.from_stream(dt.scan(columns=selected))
         except Exception as e:
             raise SourceError(f"{ref.raw}: cannot read Delta table: {e}") from e
 
-    return OpenedTable(
+    opened = OpenedTable(
         ref=ref,
         version=f"version={version}",
         schema=normalize_schema(schema),
         metadata_row_count=row_count,
         _read=read,
     )
+    return opened

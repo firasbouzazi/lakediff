@@ -232,6 +232,29 @@ r.to_dict()  # everything, JSON-ready
    offset, rounding, whole-hour shifts, sub-second differences, NULL vs empty string, whitespace,
    case).
 
+**Filtering with where.** `where` is always applied by DuckDB to every row read, so whatever a
+reader skips can never change the result. To read less, lakediff also hands the reader the parts
+of `where` it can translate exactly: the terms joined by a top-level `AND` that compare a column
+with a literal (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `NOT IN`, `BETWEEN`, `IS [NOT] NULL`, and
+`OR` of those). PyIceberg and delta-rs then skip files using their column statistics and
+partition values; Hive tables skip partitions (see [Hive tables](#hive-tables)). The report says
+what was pushed:
+
+```
+$ lakediff ice.sales.orders delta:delta_orders --key order_id --where "order_date >= '2024-03-01'"
+ice.sales.orders@snapshot=2947591838306262260 vs delta:delta_orders@version=11
+PASS  schema identical (3 columns)
+PASS  14,000 rows on both sides (scan)
+      left: where pushed to the Iceberg scan: (order_date >= '2024-03-01')
+      right: where pushed to the Delta scan: (order_date >= '2024-03-01')
+PASS  all 1,024 buckets match
+PASS  identical
+```
+
+A term is pushed only when the reader compares like DuckDB: integer columns take integer
+literals, decimal literals must fit the column's scale, 32-bit float columns are never pushed, and
+a timestamp literal for a timestamp-with-time-zone column is read as UTC (lakediff's time zone).
+
 **Why not compare physical partitions or files?** Two copies of a table almost never share a
 layout. Iceberg and Delta partition, compact and order data differently, and a migration usually
 changes all of that. Buckets derived from the key are the same on both sides whatever the layout.
@@ -363,8 +386,9 @@ path.
   supported from files: text tables with complex types or `escape.delim` (read them through
   HiveServer2). Not supported at all: Spark datasource tables without a Hive-compatible schema.
 - Nested types are compared as values; type changes inside them are not classified.
-- `where` is applied after reading. Only Hive tables skip data with it (partition pruning);
-  Iceberg and Delta tables are read in full.
+- `where` terms are pushed to the Iceberg and Delta readers only when they compare a column with
+  a literal (see [Filtering with where](#filtering-with-where)); function calls, column-to-column
+  comparisons and 32-bit float columns are filtered after reading.
 - Hive partitions are listed in full from the metastore before pruning, which can take a while
   for tables with hundreds of thousands of partitions.
 
@@ -373,7 +397,6 @@ path.
 - WebHDFS/HttpFS access for Hive files
 - AWS Glue, S3 Tables
 - Pushdown of the bucket checksums to Athena, Databricks SQL and Trino
-- `where` pushdown to Iceberg and Delta (file skipping)
 - Airflow operator and a GitHub Action
 - HTML report
 

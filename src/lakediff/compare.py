@@ -10,7 +10,7 @@ import duckdb
 import pyarrow as pa
 
 from lakediff.config import CheckSpec, Config, load_config, parse_table_ref
-from lakediff.errors import ConfigError
+from lakediff.errors import ConfigError, LakediffError, SourceError
 from lakediff.normalize import (
     INCOMPATIBLE,
     Rules,
@@ -152,7 +152,9 @@ class Engine:
             self.run(f"CREATE TABLE {side} AS SELECT {select} FROM {src}{predicate}")
         except duckdb.Error as e:
             if failures:
-                raise failures[0] from None
+                if isinstance(failures[0], LakediffError):
+                    raise failures[0] from None
+                raise SourceError(f"{table.label}: cannot read: {failures[0]}") from failures[0]
             if not where or not isinstance(e, duckdb.ProgrammingError):  # parser, binder, catalog
                 raise
             raise ConfigError(f"invalid where predicate {where!r}: {e}") from e

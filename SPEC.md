@@ -53,8 +53,23 @@ The Arrow streams are registered in an in-process DuckDB connection. Data is rea
 of the hashing step to remote engines is on the roadmap.
 
 `where:` (optional SQL predicate) is applied in DuckDB to both sides. Sources may use it to skip
-data that cannot match (Hive partition pruning, section 9); the predicate is still applied to
-every row read, so skipping never changes the result.
+data that cannot match; the predicate is still applied to every row read, so skipping never
+changes the result:
+
+- Iceberg and Delta: `where` is parsed by DuckDB and split on its top-level `AND`. Terms made of
+  column-vs-literal comparisons (`= <> < <= > >=`, `IN`, `NOT IN`, `BETWEEN`, `IS [NOT] NULL`, and
+  `OR`/`AND` of those) are translated to a PyIceberg `row_filter` or a delta-rs DataFusion
+  `predicate`, which skip files by statistics and partition values. Literals are converted to
+  the column's type, and a term is pushed only if the reader compares exactly like DuckDB:
+  integer columns take integer literals only; decimal literals must fit the column's scale
+  and precision (sent to DataFusion as `CAST(... AS DECIMAL(p,s))`); `float` (32-bit) columns
+  are never pushed (single and double precision round differently); timestamp literals with
+  an offset are not pushed, and naive ones on a timestamp-with-time-zone column mean UTC, the
+  engine's time zone. Other terms (functions, column-to-column, subqueries) are not pushed. If
+  a reader rejects the translated filter, the table is read without it.
+- Hive: partition pruning, section 9.
+- The report notes per side what was pushed (`where pushed to the Iceberg scan: ...`) or pruned.
+- An error raised by a reader while DuckDB consumes it is reported as a source error (exit 2).
 
 ## 4. Checks (cheapest first)
 

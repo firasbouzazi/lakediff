@@ -53,23 +53,46 @@ def _only_partition_columns(node: dict[str, Any], partition_columns: set[str]) -
     return referenced
 
 
-def partition_filter(con: duckdb.DuckDBPyConnection, where: str, partition_columns: set[str]) -> str | None:
-    """``SELECT * FROM __partitions WHERE <terms of where on partition columns only>``, or None."""
+def parse_where(
+    con: duckdb.DuckDBPyConnection, where: str
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """Parse ``where`` with DuckDB: (the parsed statement, its top-level AND terms), or None."""
     parsed = json.loads(con.execute("SELECT json_serialize_sql(?)", [_PREFIX + where]).fetchall()[0][0])
     if parsed.get("error") or len(parsed.get("statements", [])) != 1:
         return None  # the row filter reports the error
     node = parsed["statements"][0]["node"]
     if node.get("type") != "SELECT_NODE" or not node.get("where_clause"):
         return None
-    terms = [t for t in _conjuncts(node["where_clause"]) if _only_partition_columns(t, partition_columns)]
-    if not terms:
-        return None
+    return parsed, _conjuncts(node["where_clause"])
+
+
+def render_terms(con: duckdb.DuckDBPyConnection, parsed: dict[str, Any], terms: list[dict[str, Any]]) -> str:
+    """``SELECT * FROM __partitions WHERE <terms joined by AND>`` (DuckDB SQL)."""
+    node = parsed["statements"][0]["node"]
+    where_clause = node["where_clause"]
     if len(terms) == 1:
         node["where_clause"] = terms[0]
     else:
-        node["where_clause"] = {**node["where_clause"], "type": "CONJUNCTION_AND", "children": terms}
-    query = con.execute("SELECT json_deserialize_sql(?::JSON)", [json.dumps(parsed)]).fetchall()[0][0]
-    return str(query)
+        node["where_clause"] = {**where_clause, "type": "CONJUNCTION_AND", "children": terms}
+    try:
+        return str(con.execute("SELECT json_deserialize_sql(?::JSON)", [json.dumps(parsed)]).fetchall()[0][0])
+    finally:
+        node["where_clause"] = where_clause
+
+
+def predicate_text(sql: str) -> str:
+    """The predicate of a query built by render_terms."""
+    return sql[len(_PREFIX) :] if sql.startswith(_PREFIX) else sql.split(" WHERE ", 1)[-1]
+
+
+def partition_filter(con: duckdb.DuckDBPyConnection, where: str, partition_columns: set[str]) -> str | None:
+    """``SELECT * FROM __partitions WHERE <terms of where on partition columns only>``, or None."""
+    result = parse_where(con, where)
+    if result is None:
+        return None
+    parsed, conjuncts = result
+    terms = [t for t in conjuncts if _only_partition_columns(t, partition_columns)]
+    return render_terms(con, parsed, terms) if terms else None
 
 
 def has_partition_terms(where: str, partition_columns: set[str]) -> bool:

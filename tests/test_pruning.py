@@ -130,7 +130,10 @@ def test_pruned_partitions_are_not_read(metastore, table, tmp_path, lake):
     right, _ = lake.delta("expected", expected)
     r = diff(table, right, key="id", where="dt < '2024-02-01'", config=CONFIG)
     assert r.identical
-    assert r.notes == ["left: read 2 of 4 partitions (where)"]
+    assert r.notes == [
+        "left: read 2 of 4 partitions (where)",
+        "right: where pushed to the Delta scan: (dt < '2024-02-01')",
+    ]
     assert "      left: read 2 of 4 partitions (where)" in render_text(r).splitlines()
     assert render_dict(r)["notes"] == r.notes
 

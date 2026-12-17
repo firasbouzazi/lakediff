@@ -9,6 +9,7 @@ import pyarrow as pa
 from lakediff.config import TableRef
 from lakediff.errors import SourceError
 from lakediff.sources import OpenedTable, normalize_schema
+from lakediff.sources.pushdown import build_pushdown, to_iceberg
 
 
 def _load_table(ref: TableRef):  # type: ignore[no-untyped-def]
@@ -75,15 +76,27 @@ def open_iceberg(ref: TableRef) -> OpenedTable:
 
     def read(columns: Sequence[str] | None, where: str | None = None) -> pa.RecordBatchReader:
         fields = tuple(columns) if columns else ("*",)
+        opened.scan_notes.clear()
+        pushdown = build_pushdown(where, schema)
+        if pushdown is not None:
+            try:
+                reader = table.scan(
+                    row_filter=to_iceberg(pushdown), snapshot_id=snapshot_id, selected_fields=fields
+                ).to_arrow_batch_reader()
+                opened.scan_notes.append(f"where pushed to the Iceberg scan: {pushdown.sql}")
+                return reader
+            except Exception as e:  # the row filter still applies: read everything instead
+                opened.scan_notes.append(f"where not pushed to the Iceberg scan ({e})")
         try:
             return table.scan(snapshot_id=snapshot_id, selected_fields=fields).to_arrow_batch_reader()
         except ValueError as e:
             raise SourceError(f"{ref.raw}: {e}") from e
 
-    return OpenedTable(
+    opened = OpenedTable(
         ref=ref,
         version=f"snapshot={snapshot_id}",
         schema=normalize_schema(schema),
         metadata_row_count=row_count,
         _read=read,
     )
+    return opened
