@@ -53,6 +53,10 @@ def open_table(ref: TableRef) -> OpenedTable:
         from lakediff.sources.delta import open_delta
 
         return open_delta(ref)
+    if ref.format == "unity":
+        from lakediff.sources.unity import open_unity
+
+        return open_unity(ref)
     if ref.format == "hive":
         from lakediff.sources.hive import open_hive
 

@@ -19,6 +19,7 @@ DEFAULT_CONFIG_FILE = "lakediff.yml"
 BUILTIN_DELTA_CATALOG = "delta"
 
 _SECRET_KEY_PATTERNS = ("*secret*", "*password*", "*token*", "*credential*", "*access-key*", "*access_key*")
+_NOT_SECRET_KEYS = {"credential_vending"}  # match a secret pattern but hold no secret
 _ENV_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _PIN = re.compile(r"^(?P<base>.+)@(?P<kind>snapshot|version|ts)=(?P<value>[^@]+)$")
 
@@ -26,7 +27,7 @@ _PIN = re.compile(r"^(?P<base>.+)@(?P<kind>snapshot|version|ts)=(?P<value>[^@]+)
 @dataclass(frozen=True)
 class CatalogConfig:
     name: str
-    format: str  # "iceberg" | "delta" | "hive"
+    format: str  # "iceberg" | "delta" | "hive" | "unity"
     properties: dict[str, Any] = field(default_factory=dict)
 
 
@@ -111,7 +112,10 @@ def expand_env(value: Any) -> Any:
 def _check_no_literal_secrets(where: str, value: Any) -> None:
     if isinstance(value, dict):
         for k, v in value.items():
-            is_secret = any(fnmatch.fnmatch(str(k).lower(), p) for p in _SECRET_KEY_PATTERNS)
+            key = str(k).lower()
+            is_secret = key not in _NOT_SECRET_KEYS and any(
+                fnmatch.fnmatch(key, p) for p in _SECRET_KEY_PATTERNS
+            )
             if is_secret and isinstance(v, str) and not _ENV_VAR.fullmatch(v.strip()):
                 raise ConfigError(
                     f"{where}.{k} looks like a secret: use ${{ENV_VAR}} instead of a literal value"
@@ -142,6 +146,22 @@ def _check_hive_read(name: str, props: dict[str, Any]) -> None:
         raise ConfigError(f"catalog {name!r}: hiveserver2.session_config must be a mapping")
 
 
+def _check_unity(name: str, props: dict[str, Any]) -> None:
+    uri = str(props.get("uri", ""))
+    if not uri.startswith(("http://", "https://")):
+        raise ConfigError(
+            f"catalog {name!r}: Unity Catalog needs uri: https://<workspace> (or http://host:port)"
+        )
+    if props.get("token") and (props.get("client_id") or props.get("client_secret")):
+        raise ConfigError(f"catalog {name!r}: use either token or client_id/client_secret, not both")
+    if bool(props.get("client_id")) != bool(props.get("client_secret")):
+        raise ConfigError(f"catalog {name!r}: OAuth needs both client_id and client_secret")
+    if not isinstance(props.get("credential_vending", True), bool):
+        raise ConfigError(f"catalog {name!r}: credential_vending must be true or false")
+    if not isinstance(props.get("storage_options") or {}, dict):
+        raise ConfigError(f"catalog {name!r}: storage_options must be a mapping")
+
+
 def parse_config(data: dict[str, Any] | None) -> Config:
     data = data or {}
     catalogs: dict[str, CatalogConfig] = {}
@@ -154,12 +174,16 @@ def parse_config(data: dict[str, Any] | None) -> Config:
         _check_no_literal_secrets(f"catalogs.{name}", raw)
         props = dict(raw)
         fmt = props.pop("format", None)
-        if fmt not in ("iceberg", "delta", "hive"):
-            raise ConfigError(f"catalog {name!r}: format must be 'iceberg', 'delta' or 'hive', got {fmt!r}")
+        if fmt not in ("iceberg", "delta", "hive", "unity"):
+            raise ConfigError(
+                f"catalog {name!r}: format must be 'iceberg', 'delta', 'hive' or 'unity', got {fmt!r}"
+            )
         if fmt == "hive" and not str(props.get("uri", "")).startswith("thrift://"):
             raise ConfigError(f"catalog {name!r}: Hive catalogs need uri: thrift://host:port")
         if fmt == "hive":
             _check_hive_read(name, props)
+        if fmt == "unity":
+            _check_unity(name, props)
         if fmt == "delta" and props.get("type", "path") != "path":
             raise ConfigError(f"catalog {name!r}: only type 'path' is supported for Delta in v0.1")
         catalogs[name] = CatalogConfig(name=name, format=fmt, properties=props)
@@ -203,11 +227,18 @@ def parse_table_ref(raw: str, config: Config) -> TableRef:
             raise ConfigError(f"{raw!r}: use 'catalog:path' for Delta catalog {catalog_name!r}")
         if "." not in identifier:
             raise ConfigError(f"{raw!r}: expected catalog.namespace.table")
+        if catalog.format == "unity" and identifier.count(".") != 2:
+            raise ConfigError(f"{raw!r}: expected {catalog_name}.<uc_catalog>.<schema>.<table>")
     if not identifier:
         raise ConfigError(f"{raw!r}: empty table identifier")
 
     if pin is not None:
-        allowed = {"iceberg": ("snapshot", "ts"), "delta": ("version", "ts"), "hive": ()}[catalog.format]
+        allowed = {
+            "iceberg": ("snapshot", "ts"),
+            "delta": ("version", "ts"),
+            "unity": ("version", "ts"),
+            "hive": (),
+        }[catalog.format]
         if catalog.format == "hive":
             raise ConfigError(f"{raw!r}: Hive tables are not versioned, @{pin.kind}= cannot be used")
         if pin.kind not in allowed:

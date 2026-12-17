@@ -45,3 +45,21 @@ jobs:
       - name: Hive logs
         if: failure()
         run: docker compose -f tests/docker-compose.hive.yml logs --tail 200
+
+  unity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the open-source Unity Catalog server
+        run: |
+          mkdir -p /tmp/lakediff-uc && chmod 777 /tmp/lakediff-uc
+          docker compose -f tests/docker-compose.unity.yml up -d
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - run: uv run pytest tests/test_unity_integration.py -v
+        env:
+          LAKEDIFF_UC_URI: http://localhost:8080
+          LAKEDIFF_UC_DIR: /tmp/lakediff-uc
+      - name: Unity Catalog logs
+        if: failure()
+        run: docker compose -f tests/docker-compose.unity.yml logs --tail 200

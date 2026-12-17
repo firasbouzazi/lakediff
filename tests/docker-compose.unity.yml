@@ -1,0 +1,12 @@
+# Open-source Unity Catalog server for tests/test_unity_integration.py:
+#
+#   mkdir -p /tmp/lakediff-uc && chmod 777 /tmp/lakediff-uc
+#   docker compose -f tests/docker-compose.unity.yml up -d
+#   LAKEDIFF_UC_URI=http://localhost:8080 uv run pytest tests/test_unity_integration.py
+services:
+  unity:
+    image: unitycatalog/unitycatalog:v0.8.0
+    ports: ["8080:8080"]
+    volumes:
+      # Same path inside and outside the container, so table locations resolve on both sides.
+      - /tmp/lakediff-uc:/tmp/lakediff-uc

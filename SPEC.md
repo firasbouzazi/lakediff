@@ -13,11 +13,12 @@ In v0.1:
 |----------|---------------------------------------------------------------------------|
 | Iceberg  | PyIceberg catalogs (`rest`, `sql`), format v1/v2, position delete files    |
 | Delta    | Tables by path (local, `s3://`, ...) via `deltalake` (delta-rs), deletion vectors |
-| Hive     | v0.2, see section 9: tables from a Hive Metastore, Parquet/ORC/text, non-ACID |
+| Hive     | v0.2, see section 9: tables from a Hive Metastore, files or HiveServer2    |
+| Unity    | v0.3, see section 10: Delta tables from Unity Catalog (Databricks or OSS)   |
 | Engine   | DuckDB, in-process                                                        |
 | Output   | Human (rich), JSON, Python API (Arrow)                                    |
 
-Out of scope for v0.1: Unity Catalog, Glue, S3 Tables, pushdown to remote engines,
+Out of scope for v0.1: Glue, S3 Tables, pushdown to remote engines,
 Iceberg equality deletes (PyIceberg cannot read them; lakediff fails with exit code 2
 rather than return wrong results), Iceberg v3 deletion vectors.
 
@@ -29,6 +30,8 @@ Read-only: lakediff never writes to either side.
 <catalog>.<namespace>.<table>[@<pin>]     # Iceberg catalog declared in lakediff.yml
 <catalog>:<path>[@<pin>]                  # Delta "path" catalog declared in lakediff.yml
 delta:<path>[@<pin>]                      # built-in Delta path catalog, no config needed
+<catalog>.<database>.<table>              # Hive catalog (section 9), no pins
+<catalog>.<uc_catalog>.<schema>.<table>[@<pin>]   # Unity Catalog (section 10)
 ```
 
 Pins: `@snapshot=<id>` (Iceberg), `@version=<n>` (Delta), `@ts=<iso8601>` (both: latest
@@ -230,6 +233,59 @@ Tests: unit tests against an in-memory metastore over local files, and integrati
 a real HMS and HiveServer2 (`apache/hive:4.0.1`, ACID tables created, updated and deleted
 through HiveServer2; run when `LAKEDIFF_HMS_URI` / `LAKEDIFF_HS2_HOST` are set; CI starts them).
 
-## 10. Non-goals for v0.1
+## 10. Unity Catalog source (v0.3)
+
+Reads Delta tables registered in Unity Catalog: Databricks, or the open-source server
+(unitycatalog.io), which share the same REST API (`/api/2.1/unity-catalog`).
+
+```yaml
+catalogs:
+  dbx:
+    format: unity
+    uri: https://dbc-1234abcd.cloud.databricks.com   # or http://localhost:8080 (OSS server)
+    token: ${DATABRICKS_TOKEN}            # personal access token or any OAuth access token
+    # client_id: ${DATABRICKS_CLIENT_ID}  # or OAuth machine-to-machine (service principal)
+    # client_secret: ${DATABRICKS_CLIENT_SECRET}
+    credential_vending: true              # default
+    storage_options: {AWS_REGION: eu-west-1}
+```
+
+Reference: `<catalog>.<uc_catalog>.<schema>.<table>`, e.g. `dbx.main.sales.orders`. Pins as for
+Delta: `@version=<n>`, `@ts=<iso8601>`.
+
+- Metadata: `GET /tables/{full_name}` gives `table_type`, `data_source_format`, `table_id` and
+  `storage_location`. Accepted: `MANAGED` and `EXTERNAL` tables with `data_source_format: DELTA`
+  (UniForm tables included: they are Delta tables). Rejected with an explanation: views,
+  materialized views, streaming tables, foreign tables, non-Delta formats. Managed Iceberg
+  tables are read through Unity Catalog's Iceberg REST endpoint with an `iceberg` catalog
+  (`type: rest`, `uri: <workspace>/api/2.1/unity-catalog/iceberg-rest`, `warehouse: <catalog>`,
+  `token`): the error message says so.
+- Data: delta-rs reads `storage_location`, so deletion vectors and pins work as for Delta by
+  path (section 3); the version is reported as `version=<n>`.
+- Credentials: with `credential_vending: true`, lakediff asks for read-only temporary
+  credentials (`POST /temporary-table-credentials`, `operation: READ`) and passes them to
+  delta-rs: AWS session credentials, Azure SAS tokens or Entra ID (AAD) tokens. On Databricks this needs external data
+  access enabled on the metastore and the `EXTERNAL USE SCHEMA` privilege; a refusal is
+  reported with that hint. Vended GCP OAuth tokens cannot be used: delta-rs' GCS client only
+  takes service-account credentials, so GCS tables need `credential_vending: false` and the
+  machine's own Google credentials. Cloudflare R2 credentials are not supported yet. With
+  `credential_vending: false`, or for `file:` locations, `storage_options` and the standard
+  environment are used. `storage_options` are always merged under the vended credentials
+  (e.g. `AWS_REGION`, which vending does not return).
+- Authentication: `token` (sent as a bearer token), or `client_id` and `client_secret` for OAuth
+  machine-to-machine (`POST <uri>/oidc/v1/token`, `grant_type=client_credentials`,
+  `scope=all-apis`). Neither: no `Authorization` header (OSS server without auth). Both are
+  secrets: only `${VAR}` values are accepted.
+- Errors: HTTP 404 means table not found, 401/403 means not authorized (with Unity Catalog's
+  message), and a connection failure reports the URI. All of these are source errors (exit 2).
+- Vended credentials expire (typically after an hour); a diff that reads for longer fails with
+  a storage error.
+
+Tests: unit tests against a fake Unity Catalog HTTP server (authentication, vending to
+storage options, errors), and integration tests against the OSS server
+(`unitycatalog/unitycatalog:v0.8.0`) with Delta tables written to a directory mounted at the
+same path in the container (run when `LAKEDIFF_UC_URI` is set; CI starts it).
+
+## 11. Non-goals for v0.1
 
 Distributed execution, sampling, schema migration suggestions, writing results back to a table.

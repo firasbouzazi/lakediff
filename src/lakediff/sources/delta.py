@@ -12,12 +12,16 @@ from lakediff.sources import OpenedTable, normalize_schema
 
 
 def open_delta(ref: TableRef) -> OpenedTable:
-    from deltalake import DeltaTable
-
     storage_options = {
         k: str(v) for k, v in expand_env(ref.catalog.properties.get("storage_options") or {}).items()
     }
-    path = ref.identifier
+    return open_delta_location(ref, ref.identifier, storage_options)
+
+
+def open_delta_location(ref: TableRef, path: str, storage_options: dict[str, str]) -> OpenedTable:
+    """Open the Delta table at ``path`` at the version pinned by ``ref``."""
+    from deltalake import DeltaTable
+
     try:
         if ref.pin is not None and ref.pin.kind == "version":
             dt = DeltaTable(path, version=ref.pin.as_int(), storage_options=storage_options or None)

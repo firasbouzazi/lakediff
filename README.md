@@ -16,9 +16,9 @@ and tells you *where* they differ and *why*: missing rows, duplicate keys, a tim
 shifted by one hour, amounts rounded, NULLs turned into empty strings. Built for validating
 migrations (Hive to Delta, Delta to Iceberg, on-prem to cloud) and replications.
 
-> Status: early. Iceberg (PyIceberg catalogs), Delta (by path) and Hive (Hive Metastore, with
-> HiveServer2 for ACID tables and views) are supported today; Unity Catalog, Glue and S3 Tables are on the
-> [roadmap](#roadmap).
+> Status: early. Iceberg (PyIceberg catalogs), Delta (by path or from Unity Catalog) and Hive
+> (Hive Metastore, with HiveServer2 for ACID tables and views) are supported today; Glue and
+> S3 Tables are on the [roadmap](#roadmap).
 
 ## Install
 
@@ -66,6 +66,12 @@ catalogs:
       # user: ${HS2_USER}          # LDAP / PLAIN
       # password: ${HS2_PASSWORD}
       use_ssl: true
+  dbx:
+    format: unity                  # Databricks or the open-source Unity Catalog server
+    uri: https://dbc-1234abcd.cloud.databricks.com
+    token: ${DATABRICKS_TOKEN}     # or client_id/client_secret for a service principal
+    storage_options:               # merged under the temporary credentials Unity Catalog vends
+      AWS_REGION: eu-west-1
 ```
 
 - Keys other than `format` are passed to PyIceberg as catalog properties (`s3.endpoint`,
@@ -74,6 +80,8 @@ catalogs:
   (`AWS_PROFILE`, instance roles, ...). A literal value in a secret-looking key (`credential`,
   `token`, `*secret*`, `*password*`, ...) is rejected.
 - Delta tables need no catalog: `delta:/path/or/s3://uri` always works.
+- Unity Catalog resolves a table to its storage location and vends read-only temporary
+  credentials for it. See [Unity Catalog tables](#unity-catalog-tables).
 - Hive tables are read from their files (Parquet, ORC, text) when possible, with the metastore
   schema as the source of truth, and through HiveServer2 otherwise. Supported locations:
   `file:`, `s3:`/`s3a:`, `hdfs:` (needs libhdfs and a Hadoop classpath on the machine running
@@ -85,11 +93,12 @@ catalogs:
 lakediff prod_iceberg.sales.orders lake:s3://lake/orders --key order_id
 ```
 
-Tables are referenced as `catalog.namespace.table` (Iceberg), `catalog.database.table` (Hive)
-or `catalog:path` (Delta). A Hive to Delta migration check looks like:
+Tables are referenced as `catalog.namespace.table` (Iceberg), `catalog.database.table` (Hive),
+`catalog.uc_catalog.schema.table` (Unity Catalog) or `catalog:path` (Delta). A Cloudera Hive to
+Databricks migration check looks like:
 
 ```bash
-lakediff cdh.sales.orders lake:s3://lake/orders --key order_id
+lakediff cdh.sales.orders dbx.main.sales.orders --key order_id
 ```
 
 
@@ -316,11 +325,40 @@ Reading through HiveServer2:
   table goes over the HiveServer2 connection, which is slower than reading files: use it for the
   tables that need it.
 
+## Unity Catalog tables
+
+lakediff reads Delta tables registered in Unity Catalog, on Databricks or the open-source server,
+with delta-rs: deletion vectors are applied and `@version=` / `@ts=` pins work as for Delta by
+path.
+
+- **Authentication:** `token` (a personal access token or any OAuth access token), or
+  `client_id` and `client_secret` for a service principal (OAuth machine-to-machine). Both come
+  from `${VAR}` only. Without either, no credentials are sent (open-source server without auth).
+- **Storage credentials:** by default lakediff asks Unity Catalog for read-only temporary
+  credentials for the table (credential vending). AWS and Azure (SAS or Entra ID token) are
+  supported. On Databricks this needs external data access enabled on the metastore and the
+  `EXTERNAL USE SCHEMA` privilege on the schema; a refusal says so. Set
+  `credential_vending: false` to use `storage_options` and the machine's own credentials instead.
+- **Tables:** managed and external Delta tables, UniForm included. Views, materialized views,
+  streaming tables and foreign tables are rejected. So are managed Iceberg tables: read those with
+  an `iceberg` catalog on Unity Catalog's Iceberg REST endpoint:
+
+  ```yaml
+  dbx_iceberg:
+    format: iceberg
+    type: rest
+    uri: https://dbc-1234abcd.cloud.databricks.com/api/2.1/unity-catalog/iceberg-rest
+    warehouse: main                # the Unity Catalog catalog
+    token: ${DATABRICKS_TOKEN}
+  ```
+
 ## Limitations
 
 - Iceberg equality deletes cannot be read by PyIceberg: lakediff stops with exit code 2 rather
   than report wrong results. Iceberg v3 deletion vectors are not supported yet.
-- Delta tables are referenced by path only (no Unity Catalog yet).
+- Unity Catalog: vended GCP tokens cannot be used by delta-rs (its GCS client takes service-account
+  credentials only), so tables on GCS need `credential_vending: false`. Cloudflare R2 is not
+  supported yet. Vended credentials expire (typically after an hour), so a longer read fails.
 - Hive ACID tables, views and formats other than Parquet, ORC and text need HiveServer2. Not
   supported from files: text tables with complex types or `escape.delim` (read them through
   HiveServer2). Not supported at all: Spark datasource tables without a Hive-compatible schema.
@@ -333,7 +371,7 @@ Reading through HiveServer2:
 ## Roadmap
 
 - WebHDFS/HttpFS access for Hive files
-- Unity Catalog, AWS Glue, S3 Tables
+- AWS Glue, S3 Tables
 - Pushdown of the bucket checksums to Athena, Databricks SQL and Trino
 - `where` pushdown to Iceberg and Delta (file skipping)
 - Airflow operator and a GitHub Action
@@ -360,6 +398,15 @@ Integration tests against a real Hive Metastore and HiveServer2 run when `LAKEDI
 mkdir -p /tmp/lakediff-hms && chmod 777 /tmp/lakediff-hms
 docker compose -f tests/docker-compose.hive.yml up -d
 LAKEDIFF_HMS_URI=thrift://localhost:9083 LAKEDIFF_HS2_HOST=localhost uv run pytest
+```
+
+Integration tests against the open-source Unity Catalog server run when `LAKEDIFF_UC_URI` is
+set; CI starts it from `tests/docker-compose.unity.yml`:
+
+```bash
+mkdir -p /tmp/lakediff-uc && chmod 777 /tmp/lakediff-uc
+docker compose -f tests/docker-compose.unity.yml up -d
+LAKEDIFF_UC_URI=http://localhost:8080 uv run pytest tests/test_unity_integration.py
 ```
 
 See [SPEC.md](SPEC.md) for the v0.1 specification.
