@@ -1,0 +1,158 @@
+# lakediff v0.1 specification
+
+Diff any two lakehouse tables (Iceberg, Delta; Hive later), across catalogs and clouds,
+without copying or exporting the data, and explain *where* and *why* they differ.
+
+Primary use case: validating a migration or a replication (e.g. Hive -> Delta, Delta -> Iceberg).
+
+## 1. Scope
+
+In v0.1:
+
+| Area     | Supported                                                                 |
+|----------|---------------------------------------------------------------------------|
+| Iceberg  | PyIceberg catalogs (`rest`, `sql`), format v1/v2, position delete files    |
+| Delta    | Tables by path (local, `s3://`, ...) via `deltalake` (delta-rs), deletion vectors |
+| Engine   | DuckDB, in-process                                                        |
+| Output   | Human (rich), JSON, Python API (Arrow)                                    |
+
+Out of scope for v0.1: Hive, Unity Catalog, Glue, S3 Tables, pushdown to remote engines,
+Iceberg equality deletes (PyIceberg cannot read them; lakediff fails with exit code 2
+rather than return wrong results), Iceberg v3 deletion vectors.
+
+Read-only: lakediff never writes to either side.
+
+## 2. Table references
+
+```
+<catalog>.<namespace>.<table>[@<pin>]     # Iceberg catalog declared in lakediff.yml
+<catalog>:<path>[@<pin>]                  # Delta "path" catalog declared in lakediff.yml
+delta:<path>[@<pin>]                      # built-in Delta path catalog, no config needed
+```
+
+Pins: `@snapshot=<id>` (Iceberg), `@version=<n>` (Delta), `@ts=<iso8601>` (both: latest
+snapshot/version at or before that time). Without a pin the current snapshot/version is used.
+The resolved snapshot id / version is always reported.
+
+## 3. Reading
+
+Each side is read with the format's own reader so that deletes are applied correctly:
+
+- Iceberg: `table.scan(snapshot_id=..., selected_fields=...).to_arrow_batch_reader()`
+  (applies position delete files).
+- Delta: `DeltaTable(path, version=...).scan(columns=...)` (DataFusion engine, applies
+  deletion vectors and column mapping). The pyarrow engine is not used: it refuses tables
+  with deletion vectors.
+
+The Arrow streams are registered in an in-process DuckDB connection. Data is read in place
+(no export, no staging copy) but it does travel to the machine running lakediff; pushdown
+of the hashing step to remote engines is on the roadmap.
+
+`where:` (optional SQL predicate) is applied in DuckDB to both sides.
+
+## 4. Checks (cheapest first)
+
+1. **Schema.** Columns matched by name (case-insensitive, after `rename`), minus `exclude`.
+   Each pair is classified:
+   - `identical`
+   - `widened`  (int8<int16<int32<int64, float32<float64, decimal precision up with same scale,
+     date->timestamp, string->large string, timestamp unit change)
+   - `compatible` (other pairs DuckDB can unify losslessly enough to compare, e.g. timestamp vs timestamptz)
+   - `incompatible` (compared as VARCHAR)
+   Nullability changes and columns present on one side only are reported.
+   Compared columns are cast to a common type before hashing.
+2. **Row counts.** From metadata when exact (Iceberg snapshot summary with no delete files,
+   Delta `count()` when every file has stats; never with `where:`), otherwise `COUNT(*)`.
+3. **Bucketed checksums.** `bucket = hash(key) % N` (N default 1024). Per bucket and side:
+   `count(*)` and `sum(hash(normalized row))` as HUGEINT (order-independent, duplicate-aware).
+   Buckets are logical, derived from the key, never from physical partitions/files, because
+   the two formats lay data out differently. If every bucket matches, stop: identical.
+4. **Row-level diff**, only inside mismatched buckets, joined on the key:
+   - `only_left`, `only_right`
+   - `changed` with the list of changed columns
+   - `duplicate_key`: keys appearing more than once on either side (with counts per side);
+     these keys are excluded from `changed` comparison.
+5. **Column profile** for each changed column: affected row count, 3 examples
+   (key, left, right), and hints:
+   - constant numeric offset (`+N` on every affected row)
+   - rounding (right equals left rounded to k decimals)
+   - timestamp shifted by a whole number of hours (likely timezone)
+   - NULL vs empty string
+   - whitespace-only / case-only differences
+
+## 5. Normalization rules
+
+Applied identically to both sides before hashing and comparing (all configurable):
+
+| Rule                       | Default | Effect                                                         |
+|----------------------------|---------|----------------------------------------------------------------|
+| `null_equals_empty_string` | false   | `''` -> NULL for strings                                       |
+| `trim_strings`             | false   | `trim()` strings                                               |
+| `float_tolerance`          | none    | floats/doubles: checksum on value rounded to the tolerance's decimals; row diff uses `abs(l - r) <= tol` |
+| `timestamp_precision`      | none    | truncate timestamps to `s`, `ms` or `us`                       |
+| `timezone`                 | `UTC`   | zone in which naive timestamps are interpreted; all timestamps compared as UTC |
+| `exclude`                  | []      | columns not compared                                           |
+| `rename`                   | {}      | `{left_name: right_name}`                                      |
+
+Float tolerance note: rounding can split two values within tolerance into different
+checksum buckets; the row-level step then resolves them as equal. Rounding never hides a
+difference larger than the tolerance.
+
+## 6. Configuration
+
+`lakediff.yml` (looked up in the current directory, or `--config`):
+
+```yaml
+catalogs:
+  local_iceberg: {format: iceberg, type: rest, uri: http://localhost:8181, warehouse: s3://warehouse/}
+  local_delta:   {format: delta, type: path}
+```
+
+Extra keys of an Iceberg catalog are passed to PyIceberg as catalog properties; extra keys of
+a Delta catalog under `storage_options` are passed to delta-rs. `${VAR}` is expanded from the
+environment. A literal value for a secret-looking key (`*secret*`, `*password*`, `*token*`,
+`*credential*`, `*access-key*`) is rejected: secrets come only from `${VAR}` or the standard
+AWS credential chain (e.g. `AWS_PROFILE`).
+
+Check files (`checks/*.yml`), one diff per file:
+
+```yaml
+name: orders
+left: local_iceberg.sales.orders
+right: local_delta:s3://lake/orders
+key: [order_id]
+columns: [...]          # optional allow-list
+exclude: [etl_loaded_at]
+where: "order_date >= '2024-01-01'"
+buckets: 1024
+rename: {amount: amount_eur}
+rules: {null_equals_empty_string: true, float_tolerance: 0.01}
+```
+
+## 7. CLI
+
+```
+lakediff <left> <right> --key order_id [--key ...] [--buckets 1024] [--config lakediff.yml] [--json]
+lakediff run checks/ [--json]
+```
+
+Exit codes: `0` identical, `1` differences found, `2` error (bad config, unreachable table,
+unsupported feature). `run` exits with the worst result across checks.
+
+## 8. Python API
+
+```python
+from lakediff import diff
+
+r = diff("local_iceberg.sales.orders", "delta:/data/orders", key="order_id")
+r.identical  # bool
+r.summary()  # str, same text as the CLI
+r.to_dict()  # JSON-serializable result
+r.mismatches  # pyarrow.Table: key columns, kind, changed_columns, left, right
+```
+
+`r.mismatches` is capped at `max_rows` (default 10,000); all counts and hints are exact.
+
+## 9. Non-goals for v0.1
+
+Distributed execution, sampling, schema migration suggestions, writing results back to a table.
