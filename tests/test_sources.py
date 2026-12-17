@@ -86,3 +86,12 @@ def test_delta_deletion_vectors_are_applied(lake, orders):
 def test_delta_missing_table(lake, tmp_path):
     with pytest.raises(SourceError, match="cannot open Delta table"):
         open_table(parse_table_ref(f"delta:{tmp_path}/nope", lake.config))
+
+
+def test_iceberg_catalog_name_differs_from_alias(lake, orders):
+    from lakediff.config import parse_config
+
+    lake.iceberg("orders", orders)  # created in PyIceberg catalog "ice"
+    config = parse_config({"catalogs": {"prod": {"format": "iceberg", "name": "ice", **lake.catalog_props}}})
+    opened = open_table(parse_table_ref("prod.sales.orders", config))
+    assert opened.metadata_row_count == 100

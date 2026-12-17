@@ -18,8 +18,10 @@ def _load_table(ref: TableRef):  # type: ignore[no-untyped-def]
     from lakediff.config import expand_env
 
     props = {k: str(v) for k, v in expand_env(ref.catalog.properties).items()}
+    # The PyIceberg catalog name (it scopes tables in SQL catalogs); defaults to the alias.
+    name = props.pop("name", ref.catalog.name)
     try:
-        catalog = load_catalog(ref.catalog.name, **props)
+        catalog = load_catalog(name, **props)
         return catalog.load_table(ref.identifier)
     except NoSuchTableError as e:
         raise SourceError(f"{ref.raw}: Iceberg table not found") from e
