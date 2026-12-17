@@ -27,7 +27,7 @@ _PIN = re.compile(r"^(?P<base>.+)@(?P<kind>snapshot|version|ts)=(?P<value>[^@]+)
 @dataclass(frozen=True)
 class CatalogConfig:
     name: str
-    format: str  # "iceberg" | "delta" | "hive" | "unity"
+    format: str  # "iceberg" | "delta" | "hive" | "unity" | "glue"
     properties: dict[str, Any] = field(default_factory=dict)
 
 
@@ -162,6 +162,20 @@ def _check_unity(name: str, props: dict[str, Any]) -> None:
         raise ConfigError(f"catalog {name!r}: storage_options must be a mapping")
 
 
+_GLUE_KEYS = {"region", "profile", "catalog_id", "endpoint_url", "storage_options"}
+
+
+def _check_glue(name: str, props: dict[str, Any]) -> None:
+    unknown = sorted(set(props) - _GLUE_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"catalog {name!r}: unknown Glue setting(s) {', '.join(unknown)}; "
+            f"expected {', '.join(sorted(_GLUE_KEYS))}"
+        )
+    if not isinstance(props.get("storage_options") or {}, dict):
+        raise ConfigError(f"catalog {name!r}: storage_options must be a mapping")
+
+
 def parse_config(data: dict[str, Any] | None) -> Config:
     data = data or {}
     catalogs: dict[str, CatalogConfig] = {}
@@ -174,9 +188,9 @@ def parse_config(data: dict[str, Any] | None) -> Config:
         _check_no_literal_secrets(f"catalogs.{name}", raw)
         props = dict(raw)
         fmt = props.pop("format", None)
-        if fmt not in ("iceberg", "delta", "hive", "unity"):
+        if fmt not in ("iceberg", "delta", "hive", "unity", "glue"):
             raise ConfigError(
-                f"catalog {name!r}: format must be 'iceberg', 'delta', 'hive' or 'unity', got {fmt!r}"
+                f"catalog {name!r}: format must be 'iceberg', 'delta', 'hive', 'unity' or 'glue', got {fmt!r}"
             )
         if fmt == "hive" and not str(props.get("uri", "")).startswith("thrift://"):
             raise ConfigError(f"catalog {name!r}: Hive catalogs need uri: thrift://host:port")
@@ -184,6 +198,8 @@ def parse_config(data: dict[str, Any] | None) -> Config:
             _check_hive_read(name, props)
         if fmt == "unity":
             _check_unity(name, props)
+        if fmt == "glue":
+            _check_glue(name, props)
         if fmt == "delta" and props.get("type", "path") != "path":
             raise ConfigError(f"catalog {name!r}: only type 'path' is supported for Delta in v0.1")
         catalogs[name] = CatalogConfig(name=name, format=fmt, properties=props)
@@ -227,6 +243,8 @@ def parse_table_ref(raw: str, config: Config) -> TableRef:
             raise ConfigError(f"{raw!r}: use 'catalog:path' for Delta catalog {catalog_name!r}")
         if "." not in identifier:
             raise ConfigError(f"{raw!r}: expected catalog.namespace.table")
+        if catalog.format in ("glue", "hive") and identifier.count(".") != 1:
+            raise ConfigError(f"{raw!r}: expected {catalog_name}.<database>.<table>")
         if catalog.format == "unity" and identifier.count(".") != 2:
             raise ConfigError(f"{raw!r}: expected {catalog_name}.<uc_catalog>.<schema>.<table>")
     if not identifier:
@@ -237,6 +255,7 @@ def parse_table_ref(raw: str, config: Config) -> TableRef:
             "iceberg": ("snapshot", "ts"),
             "delta": ("version", "ts"),
             "unity": ("version", "ts"),
+            "glue": ("snapshot", "version", "ts"),  # checked against the table's format when opened
             "hive": (),
         }[catalog.format]
         if catalog.format == "hive":

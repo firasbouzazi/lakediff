@@ -26,6 +26,9 @@ dependencies = [
 [project.optional-dependencies]
 sql-catalog = ["pyiceberg[sql-sqlite]>=0.9"]
 hive-kerberos = ["pyiceberg[hive-kerberos]>=0.9"]
+glue = [
+    "boto3>=1.34",
+]
 
 [project.scripts]
 lakediff = "lakediff.cli:main"
@@ -38,6 +41,8 @@ dev = [
     "pytest>=8",
     "ruff>=0.6",
     "pyiceberg[sql-sqlite]>=0.9",
+    "moto[glue,s3]>=5",
+    "boto3>=1.34",
 ]
 
 [build-system]

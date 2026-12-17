@@ -31,9 +31,12 @@ def _load_table(ref: TableRef):  # type: ignore[no-untyped-def]
 
 
 def open_iceberg(ref: TableRef) -> OpenedTable:
-    from pyiceberg.io.pyarrow import schema_to_pyarrow
+    return open_iceberg_table(ref, _load_table(ref))
 
-    table = _load_table(ref)
+
+def open_iceberg_table(ref: TableRef, table) -> OpenedTable:  # type: ignore[no-untyped-def]
+    """Open a loaded PyIceberg table at the snapshot pinned by ``ref``."""
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
 
     if ref.pin is None:
         snapshot = table.current_snapshot()

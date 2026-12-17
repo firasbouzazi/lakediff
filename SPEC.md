@@ -15,10 +15,11 @@ In v0.1:
 | Delta    | Tables by path (local, `s3://`, ...) via `deltalake` (delta-rs), deletion vectors |
 | Hive     | v0.2, see section 9: tables from a Hive Metastore, files or HiveServer2    |
 | Unity    | v0.3, see section 10: Delta tables from Unity Catalog (Databricks or OSS)   |
+| Glue     | v0.3, see section 11: Iceberg, Delta and Hive-format tables from AWS Glue    |
 | Engine   | DuckDB, in-process                                                        |
 | Output   | Human (rich), JSON, Python API (Arrow)                                    |
 
-Out of scope for v0.1: Glue, S3 Tables, pushdown to remote engines,
+Out of scope for v0.1: S3 Tables, pushdown to remote engines,
 Iceberg equality deletes (PyIceberg cannot read them; lakediff fails with exit code 2
 rather than return wrong results), Iceberg v3 deletion vectors.
 
@@ -32,6 +33,7 @@ Read-only: lakediff never writes to either side.
 delta:<path>[@<pin>]                      # built-in Delta path catalog, no config needed
 <catalog>.<database>.<table>              # Hive catalog (section 9), no pins
 <catalog>.<uc_catalog>.<schema>.<table>[@<pin>]   # Unity Catalog (section 10)
+<catalog>.<database>.<table>[@<pin>]      # AWS Glue (section 11)
 ```
 
 Pins: `@snapshot=<id>` (Iceberg), `@version=<n>` (Delta), `@ts=<iso8601>` (both: latest
@@ -301,6 +303,50 @@ storage options, errors), and integration tests against the OSS server
 (`unitycatalog/unitycatalog:v0.8.0`) with Delta tables written to a directory mounted at the
 same path in the container (run when `LAKEDIFF_UC_URI` is set; CI starts it).
 
-## 11. Non-goals for v0.1
+## 11. AWS Glue source (v0.3)
+
+Reads tables registered in the AWS Glue Data Catalog. The table's own metadata decides how it is
+read, so one `glue` catalog covers a whole lake:
+
+```yaml
+catalogs:
+  aws:
+    format: glue
+    region: eu-west-1
+    profile: prod                 # optional AWS profile; default: the standard credential chain
+    catalog_id: "123456789012"    # optional: another account's catalog
+    endpoint_url: ...             # optional: VPC endpoint or a local mock
+    storage_options: {...}        # optional, passed to the readers (override what lakediff derives)
+```
+
+Requires the `glue` extra (`pip install lakediff[glue]`, boto3). Reference:
+`<catalog>.<database>.<table>[@<pin>]`.
+
+- Metadata: `GetTable` (and `GetPartitions`, paginated, for Hive-format tables), with
+  `CatalogId` when `catalog_id` is set.
+- Iceberg (`table_type=ICEBERG`, as written by Athena, Glue, Spark, PyIceberg): read with
+  PyIceberg from the table's `metadata_location` (`StaticTable`), exactly as an Iceberg catalog
+  (section 3): position deletes, `@snapshot=`/`@ts=` pins, pushdown.
+- Delta (`table_type=DELTA`, `spark.sql.sources.provider=delta` or `classification=delta`):
+  read with delta-rs at the table location (the SerDe `path` parameter when Spark stored a
+  placeholder location), as Delta by path: deletion vectors, `@version=`/`@ts=` pins, pushdown.
+- Hive-format (Parquet, ORC, text with `LazySimpleSerDe`): read from files as in section 9,
+  Glue taking the place of the metastore: partitions from their own locations, metastore
+  schema authoritative, partition pruning. A partition whose storage format is empty inherits
+  the table's (as Athena does). No pins. There is no HiveServer2 route: views, Hudi tables and
+  other SerDes (OpenCSVSerde, JSON, Avro) are rejected with an explanation.
+- Credentials: one boto3 session (`profile`, `region`, standard chain) for Glue and for the data:
+  its credentials, frozen at open time, and `AWS_REGION` are given to PyIceberg, delta-rs and
+  pyarrow's S3 filesystem, so every reader uses the same identity. `storage_options` keys
+  override them. Lake Formation credential vending is not used.
+- Errors: table or database not found, access denied, no credentials and unreachable endpoints
+  are source errors (exit 2); a pin that does not fit the table's format is a source error too
+  (the format is known only from Glue).
+
+Tests: Glue is mocked in-process with moto; table data lives on local disk (`file:` locations),
+Iceberg tables are created with PyIceberg's Glue catalog against the mock, so the real
+`GetTable` / `GetPartitions` / Iceberg metadata paths run. No test runs against AWS itself.
+
+## 12. Non-goals for v0.1
 
 Distributed execution, sampling, schema migration suggestions, writing results back to a table.

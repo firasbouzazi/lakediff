@@ -53,6 +53,10 @@ def open_table(ref: TableRef) -> OpenedTable:
         from lakediff.sources.delta import open_delta
 
         return open_delta(ref)
+    if ref.format == "glue":
+        from lakediff.sources.glue import open_glue
+
+        return open_glue(ref)
     if ref.format == "unity":
         from lakediff.sources.unity import open_unity
 

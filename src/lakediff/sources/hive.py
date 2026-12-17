@@ -283,6 +283,12 @@ def resolve_filesystem(location: str, storage_options: dict[str, str]) -> tuple[
     if scheme in ("s3", "s3a", "s3n"):
         endpoint = storage_options.get("AWS_ENDPOINT_URL")
         kwargs: dict[str, Any] = {"region": storage_options.get("AWS_REGION") or None}
+        if storage_options.get("AWS_ACCESS_KEY_ID") and storage_options.get("AWS_SECRET_ACCESS_KEY"):
+            kwargs.update(
+                access_key=storage_options["AWS_ACCESS_KEY_ID"],
+                secret_key=storage_options["AWS_SECRET_ACCESS_KEY"],
+                session_token=storage_options.get("AWS_SESSION_TOKEN") or None,
+            )
         if endpoint:
             ep = urlparse(endpoint)
             kwargs.update(endpoint_override=ep.netloc or endpoint, scheme=ep.scheme or "https")
@@ -429,9 +435,19 @@ class _Unit:
     partition_values: dict[str, pa.Scalar]
 
 
-def open_hive(ref: TableRef, metastore: Metastore | None = None) -> OpenedTable:
+def open_hive(
+    ref: TableRef,
+    metastore: Metastore | None = None,
+    *,
+    storage_options: dict[str, str] | None = None,
+    files_only: str | None = None,
+) -> OpenedTable:
+    """Open a Hive-format table. ``files_only``: why there is no HiveServer2 route (e.g. Glue)."""
     props = expand_env(ref.catalog.properties)
-    storage_options = {k: str(v) for k, v in (props.get("storage_options") or {}).items()}
+    if storage_options is None:
+        storage_options = {k: str(v) for k, v in (props.get("storage_options") or {}).items()}
+    if files_only is not None:
+        props = {**props, "read": "files"}
     database, _, name = ref.identifier.partition(".")
     if not name or "." in name:
         raise SourceError(f"{ref.raw}: expected catalog.database.table")
@@ -449,6 +465,8 @@ def open_hive(ref: TableRef, metastore: Metastore | None = None) -> OpenedTable:
     elif blocker is None and not table.partition_keys:
         blocker = _format_blocker(table.storage, table)
     if mode == "hiveserver2" or blocker:
+        if files_only is not None:
+            raise SourceError(f"{ref.raw}: {blocker}; {files_only}")
         if mode == "files":
             raise SourceError(
                 f"{ref.raw}: {blocker}; it cannot be read with read: files, use read: auto "

@@ -16,9 +16,9 @@ and tells you *where* they differ and *why*: missing rows, duplicate keys, a tim
 shifted by one hour, amounts rounded, NULLs turned into empty strings. Built for validating
 migrations (Hive to Delta, Delta to Iceberg, on-prem to cloud) and replications.
 
-> Status: early. Iceberg (PyIceberg catalogs), Delta (by path or from Unity Catalog) and Hive
-> (Hive Metastore, with HiveServer2 for ACID tables and views) are supported today; Glue and
-> S3 Tables are on the [roadmap](#roadmap).
+> Status: early. Iceberg (PyIceberg catalogs), Delta (by path or from Unity Catalog), Hive
+> (Hive Metastore, with HiveServer2 for ACID tables and views) and AWS Glue (Iceberg, Delta and
+> Hive-format tables) are supported today; S3 Tables is on the [roadmap](#roadmap).
 
 ## Install
 
@@ -72,6 +72,11 @@ catalogs:
     token: ${DATABRICKS_TOKEN}     # or client_id/client_secret for a service principal
     storage_options:               # merged under the temporary credentials Unity Catalog vends
       AWS_REGION: eu-west-1
+  aws:
+    format: glue                   # needs lakediff[glue]
+    region: eu-west-1
+    # profile: analytics           # an AWS profile; default: the standard credential chain
+    # catalog_id: "123456789012"   # another account's Data Catalog
 ```
 
 - Keys other than `format` are passed to PyIceberg as catalog properties (`s3.endpoint`,
@@ -93,8 +98,8 @@ catalogs:
 lakediff prod_iceberg.sales.orders lake:s3://lake/orders --key order_id
 ```
 
-Tables are referenced as `catalog.namespace.table` (Iceberg), `catalog.database.table` (Hive),
-`catalog.uc_catalog.schema.table` (Unity Catalog) or `catalog:path` (Delta). A Cloudera Hive to
+Tables are referenced as `catalog.namespace.table` (Iceberg), `catalog.database.table` (Hive and
+Glue), `catalog.uc_catalog.schema.table` (Unity Catalog) or `catalog:path` (Delta). A Cloudera Hive to
 Databricks migration check looks like:
 
 ```bash
@@ -375,6 +380,40 @@ path.
     token: ${DATABRICKS_TOKEN}
   ```
 
+## AWS Glue tables
+
+A `glue` catalog reads tables registered in the AWS Glue Data Catalog. Install the extra first:
+`pip install 'lakediff[glue]'`. The table's Glue metadata decides how it is read:
+
+| Glue table | Read with | Pins |
+|---|---|---|
+| Iceberg (`table_type=ICEBERG`) | PyIceberg, from the table's current `metadata_location` | `@snapshot=`, `@ts=` |
+| Delta (`table_type=DELTA`, Spark `provider=delta` or `classification=delta`) | delta-rs, at the table location (or the SerDe `path` for Spark tables registered with a placeholder location) | `@version=`, `@ts=` |
+| Parquet, ORC, text | the Hive file reader, with Glue partitions; `where` prunes partitions as for [Hive](#hive-tables) | none |
+
+- **Credentials:** one boto3 session (`profile`, or the standard chain: environment, SSO,
+  instance role, ...) is used for Glue and for reading the data files, in `region`. Set
+  `storage_options` (`${VAR}` only for secrets) to override what the data readers get, e.g.
+  `AWS_ENDPOINT_URL` for S3-compatible storage. Only `glue:GetTable` and `glue:GetPartitions`
+  are called.
+- **Partitions** without their own storage format use the table's, as Athena does.
+- **Not supported:** Hudi tables, views, and formats that need a query engine (Avro, JSON, CSV
+  SerDes): there is no HiveServer2 for Glue, so lakediff stops with exit code 2 and says why.
+
+```
+$ lakediff aws.sales.orders aws.sales.orders_delta --key order_id --where "region = 'eu'"
+aws.sales.orders@unversioned vs aws.sales.orders_delta@version=0
+PASS  schema identical (3 columns)
+PASS  500 rows on both sides (scan)
+      left: read 1 of 2 partitions (where)
+      right: where pushed to the Delta scan: (region = 'eu')
+DIFF  1 / 1,024 buckets differ -> 1 row
+      1 changed
+WARN  `amount` differs on 1 row  <- constant offset +0.01; right is left rounded to 1 decimals
+      e.g. order_id=7: 9.59 -> 9.6
+DIFF  tables differ
+```
+
 ## Limitations
 
 - Iceberg equality deletes cannot be read by PyIceberg: lakediff stops with exit code 2 rather
@@ -389,13 +428,16 @@ path.
 - `where` terms are pushed to the Iceberg and Delta readers only when they compare a column with
   a literal (see [Filtering with where](#filtering-with-where)); function calls, column-to-column
   comparisons and 32-bit float columns are filtered after reading.
-- Hive partitions are listed in full from the metastore before pruning, which can take a while
+- AWS Glue: tables whose data access is governed by Lake Formation (no IAM access to the files)
+  cannot be read yet; lakediff does not ask Lake Formation for temporary credentials. The Glue
+  source is tested against moto, not a real AWS account.
+- Hive and Glue partitions are listed in full from the catalog before pruning, which can take a while
   for tables with hundreds of thousands of partitions.
 
 ## Roadmap
 
 - WebHDFS/HttpFS access for Hive files
-- AWS Glue, S3 Tables
+- S3 Tables, Lake Formation credential vending for Glue
 - Pushdown of the bucket checksums to Athena, Databricks SQL and Trino
 - Airflow operator and a GitHub Action
 - HTML report
@@ -431,6 +473,9 @@ mkdir -p /tmp/lakediff-uc && chmod 777 /tmp/lakediff-uc
 docker compose -f tests/docker-compose.unity.yml up -d
 LAKEDIFF_UC_URI=http://localhost:8080 uv run pytest tests/test_unity_integration.py
 ```
+
+Glue tests run against moto's in-process Glue mock (`moto` is a dev dependency), with table
+data on local disk; no AWS account is needed.
 
 See [SPEC.md](SPEC.md) for the v0.1 specification.
 
