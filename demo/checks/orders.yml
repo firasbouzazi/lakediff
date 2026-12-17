@@ -1,8 +1,0 @@
-# The migration check, once the NULL vs '' convention of the target is accepted.
-name: orders
-left: demo_iceberg.sales.orders
-right: demo_delta:s3://lake/orders
-key: order_id
-buckets: 1024
-rules:
-  null_equals_empty_string: true

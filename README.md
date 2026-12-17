@@ -16,68 +16,65 @@ and tells you *where* they differ and *why*: missing rows, duplicate keys, a tim
 shifted by one hour, amounts rounded, NULLs turned into empty strings. Built for validating
 migrations (Hive to Delta, Delta to Iceberg, on-prem to cloud) and replications.
 
-![demo](docs/demo.gif) <!-- placeholder: GIF of `make demo` -->
-
 > Status: v0.1, early. Iceberg (PyIceberg catalogs) and Delta (by path) are supported today;
 > Hive, Unity Catalog, Glue and S3 Tables are on the [roadmap](#roadmap).
 
-## Quickstart
+## Install
+
+Requires Python 3.11+.
 
 ```bash
 uv tool install git+https://github.com/firasbouzazi/lakediff
 ```
 
+or with pip:
+
 ```bash
-cat > lakediff.yml <<'EOF'
+pip install git+https://github.com/firasbouzazi/lakediff
+```
+
+## Usage guide
+
+### 1. Declare your catalogs
+
+Create `lakediff.yml` in the directory you run lakediff from (or pass `--config path`):
+
+```yaml
 catalogs:
-  prod: {format: iceberg, type: rest, uri: https://catalog.example.com, credential: "${ICEBERG_CREDENTIAL}"}
-  lake: {format: delta, type: path}
-EOF
+  prod_iceberg:
+    format: iceberg
+    type: rest                     # any PyIceberg catalog type; rest and sql are tested
+    uri: https://catalog.example.com
+    warehouse: s3://warehouse/
+    credential: "${ICEBERG_CREDENTIAL}"
+  lake:
+    format: delta
+    type: path
+    storage_options:               # passed to delta-rs
+      AWS_REGION: eu-west-1
 ```
+
+- Keys other than `format` are passed to PyIceberg as catalog properties (`s3.endpoint`,
+  `s3.region`, ...). Use `name:` if the catalog's PyIceberg name differs from its alias here.
+- Secrets come only from environment variables (`${VAR}`) or the standard AWS credential chain
+  (`AWS_PROFILE`, instance roles, ...). A literal value in a secret-looking key (`credential`,
+  `token`, `*secret*`, `*password*`, ...) is rejected.
+- Delta tables need no catalog: `delta:/path/or/s3://uri` always works.
+
+### 2. Diff two tables
 
 ```bash
-lakediff prod.sales.orders lake:s3://lake/orders --key order_id
+lakediff prod_iceberg.sales.orders lake:s3://lake/orders --key order_id
 ```
 
-Exit code `0` means identical, `1` differences, `2` error, so it drops straight into CI or an
-Airflow task.
+Tables are referenced as `catalog.namespace.table` (Iceberg) or `catalog:path` (Delta).
+Use several `--key` options (or `--key a,b`) for a composite key.
 
-### Try the demo (Docker)
-
-```bash
-git clone https://github.com/firasbouzazi/lakediff && cd lakediff
-```
-
-```bash
-make demo    # docker compose up (SeaweedFS S3 + Iceberg REST catalog), seed, diff
-```
-
-```bash
-make down
-```
-
-The seed script (`demo/seed.py`) writes `sales.orders` (100,000 rows) to Iceberg and copies it to
-Delta with five planted bugs: 5 missing rows, one duplicated key, `created_at` shifted +1h on
-30 rows, `amount` rounded to one decimal on 25 rows (one was already rounded, hence 24 below),
-and NULL written as `''` in `coupon_code`. Output of `make demo`:
+Example output for a Delta copy of an Iceberg table with a few planted bugs, run with
+`--rule null_equals_empty_string=true` (without it, a `coupon_code` NULL vs `''` difference is also reported):
 
 ```
-== 1. Raw diff: Iceberg sales.orders vs its Delta copy
-demo_iceberg.sales.orders@snapshot=4432951600557947036 vs demo_delta:s3://lake/orders@version=1
-PASS  schema identical (6 columns)
-DIFF  100,000 vs 99,996 rows (-4, metadata)
-DIFF  1,024 / 1,024 buckets differ -> 84,962 rows
-      5 only in left, 84,956 changed, 1 duplicate key
-WARN  `amount` differs on 24 rows  <- right is left rounded to 1 decimals
-      e.g. order_id=80002: 277.78 -> 277.8
-WARN  `created_at` differs on 30 rows  <- shifted +1h, likely a timezone issue
-      e.g. order_id=60001: 2024-01-26 16:40:00 -> 2024-01-26 17:40:00
-WARN  `coupon_code` differs on 84,945 rows  <- NULL vs empty string, see rule null_equals_empty_string
-      e.g. order_id=1: NULL -> ''
-DIFF  tables differ
-
-== 2. Check file with rule null_equals_empty_string (demo/checks/orders.yml)
-orders: demo_iceberg.sales.orders@snapshot=4432951600557947036 vs demo_delta:s3://lake/orders@version=1
+prod_iceberg.sales.orders@snapshot=4432951600557947036 vs lake:s3://lake/orders@version=1
 PASS  schema identical (6 columns)
 DIFF  100,000 vs 99,996 rows (-4, metadata)
 DIFF  56 / 1,024 buckets differ -> 60 rows
@@ -87,63 +84,87 @@ WARN  `amount` differs on 24 rows  <- right is left rounded to 1 decimals
 WARN  `created_at` differs on 30 rows  <- shifted +1h, likely a timezone issue
       e.g. order_id=60001: 2024-01-26 16:40:00 -> 2024-01-26 17:40:00
 DIFF  tables differ
-
-1 check: 0 identical, 1 different, 0 errors
 ```
 
-The second run applies `null_equals_empty_string`: once the target's NULL convention is accepted,
-only 56 of 1,024 buckets differ, and the row-level step runs on those buckets alone.
+Exit codes: `0` identical, `1` differences found, `2` error (bad config, table not found,
+unsupported feature).
 
-Without Docker, `uv run python demo/seed.py --local /tmp/demo` writes the same tables to a local
-SQLite Iceberg catalog and a local Delta path.
+### 3. Pin versions
 
-## Configuration
-
-`lakediff.yml` declares catalogs. Tables are referenced as `catalog.namespace.table` (Iceberg)
-or `catalog:path` (Delta); `delta:<path>` works without any config.
-
-```yaml
-catalogs:
-  prod_iceberg:
-    format: iceberg
-    type: rest                    # any PyIceberg catalog type; other keys are passed to PyIceberg
-    uri: https://catalog.example.com
-    credential: "${ICEBERG_CREDENTIAL}"
-  lake:
-    format: delta
-    type: path
-    storage_options: {AWS_REGION: eu-west-1}   # passed to delta-rs
+```bash
+lakediff prod_iceberg.sales.orders@snapshot=8421 lake:s3://lake/orders@version=12 --key order_id
 ```
 
-Secrets come only from environment variables (`${VAR}`) or the standard AWS credential chain
-(`AWS_PROFILE`, instance roles, ...). A literal value in a secret-looking key (`credential`,
-`token`, `*secret*`, `*password*`, ...) is rejected.
+`@snapshot=<id>` (Iceberg), `@version=<n>` (Delta), or `@ts=2024-06-01T00:00:00+00:00` for the
+latest snapshot/version at that time. The resolved version is always printed, so every report
+says exactly what was compared.
 
-Pin versions with `@snapshot=<id>` (Iceberg), `@version=<n>` (Delta) or `@ts=<iso8601 with offset>`
-(both). The resolved version is always printed, so a report says exactly what was compared.
+### 4. Tune the comparison
 
-Check files (`lakediff run checks/`) declare one diff each:
+| Option | Effect |
+|---|---|
+| `--exclude col` | leave a column out (e.g. load timestamps) |
+| `--columns a,b` | compare only these columns (plus the key) |
+| `--where "country = 'FR'"` | SQL predicate applied to both sides |
+| `--rename amount=amount_eur` | column renamed on the right side |
+| `--buckets 4096` | more buckets: smaller row-level step when there are many differences |
+| `--rule NAME=VALUE` | normalization rule, see below |
+
+Normalization rules, applied identically to both sides:
+
+| Rule | Default | Effect |
+|---|---|---|
+| `null_equals_empty_string` | `false` | `''` and NULL compare equal |
+| `trim_strings` | `false` | ignore leading/trailing whitespace |
+| `float_tolerance` | none | floats equal within this absolute tolerance |
+| `timestamp_precision` | none | truncate timestamps to `s`, `ms` or `us` |
+| `timezone` | `UTC` | zone in which naive timestamps are interpreted; all timestamps are compared in UTC |
+
+The hints tell you which rule fits: `NULL vs empty string, see rule null_equals_empty_string`.
+Apply a rule only once you have decided the difference is acceptable.
+
+### 5. Save checks as files
+
+For repeatable validation, put one check per YAML file in a directory:
 
 ```yaml
+# checks/orders.yml
 name: orders
 left: prod_iceberg.sales.orders
 right: lake:s3://lake/orders
 key: [order_id]
 exclude: [etl_loaded_at]
 where: "created_at >= TIMESTAMP '2024-01-01'"
-rename: {amount: amount_eur}          # left name -> right name
+rename: {amount: amount_eur}
 rules:
   null_equals_empty_string: true
-  trim_strings: false
   float_tolerance: 0.01
-  timestamp_precision: ms             # s | ms | us
-  timezone: Europe/Paris              # zone of naive timestamps; everything is compared in UTC
 ```
 
-The same options exist on the command line (`--exclude`, `--where`, `--rename a=b`,
-`--rule float_tolerance=0.01`, `--json`).
+```bash
+lakediff run checks/
+```
 
-### Python API
+`run` exits with the worst result across all checks.
+
+### 6. Use it in CI or Airflow
+
+Add `--json` for machine-readable output (counts, per-column profiles, and the mismatching rows,
+up to `--max-rows`, default 10,000). Because of the exit codes, a failing check fails the job.
+For example, as a task that gates a migration:
+
+```python
+from airflow.providers.standard.operators.bash import BashOperator
+from airflow.sdk import DAG
+
+with DAG("validate_orders_migration", schedule=None):
+    BashOperator(
+        task_id="lakediff_orders",
+        bash_command="lakediff run /opt/checks/ --config /opt/checks/lakediff.yml",
+    )
+```
+
+### 7. Python API
 
 ```python
 from lakediff import diff
@@ -154,6 +175,8 @@ print(r.summary())
 r.mismatches  # pyarrow.Table: key, kind, changed_columns, left_rows, right_rows, left, right
 r.to_dict()  # everything, JSON-ready
 ```
+
+`kind` is one of `only_left`, `only_right`, `changed`, `duplicate_key`.
 
 ## How it works
 
