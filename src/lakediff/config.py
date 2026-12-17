@@ -218,6 +218,8 @@ def parse_check(data: dict[str, Any], default_name: str) -> CheckSpec:
 
 def load_checks(path: str | os.PathLike[str]) -> list[CheckSpec]:
     p = Path(path)
+    if not p.exists():
+        raise ConfigError(f"no check files: {p} does not exist")
     files = sorted([*p.glob("*.yml"), *p.glob("*.yaml")]) if p.is_dir() else [p]
     if not files:
         raise ConfigError(f"no check files (*.yml) found in {p}")

@@ -141,6 +141,10 @@ class Engine:
         predicate = f" WHERE {where}" if where else ""
         try:
             self.run(f"CREATE TABLE {side} AS SELECT {select} FROM {src}{predicate}")
+        except duckdb.ProgrammingError as e:  # parser, binder and catalog errors
+            if not where:
+                raise
+            raise ConfigError(f"invalid where predicate {where!r}: {e}") from e
         finally:
             self.con.unregister(src)
 
