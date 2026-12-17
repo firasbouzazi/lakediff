@@ -26,7 +26,7 @@ _PIN = re.compile(r"^(?P<base>.+)@(?P<kind>snapshot|version|ts)=(?P<value>[^@]+)
 @dataclass(frozen=True)
 class CatalogConfig:
     name: str
-    format: str  # "iceberg" | "delta"
+    format: str  # "iceberg" | "delta" | "hive"
     properties: dict[str, Any] = field(default_factory=dict)
 
 
@@ -68,7 +68,7 @@ class Pin:
 class TableRef:
     raw: str
     catalog: CatalogConfig
-    identifier: str  # "namespace.table" for Iceberg, a path/URI for Delta
+    identifier: str  # "namespace.table" (Iceberg), "database.table" (Hive), a path/URI (Delta)
     pin: Pin | None = None
 
     @property
@@ -131,8 +131,10 @@ def parse_config(data: dict[str, Any] | None) -> Config:
         _check_no_literal_secrets(f"catalogs.{name}", raw)
         props = dict(raw)
         fmt = props.pop("format", None)
-        if fmt not in ("iceberg", "delta"):
-            raise ConfigError(f"catalog {name!r}: format must be 'iceberg' or 'delta', got {fmt!r}")
+        if fmt not in ("iceberg", "delta", "hive"):
+            raise ConfigError(f"catalog {name!r}: format must be 'iceberg', 'delta' or 'hive', got {fmt!r}")
+        if fmt == "hive" and not str(props.get("uri", "")).startswith("thrift://"):
+            raise ConfigError(f"catalog {name!r}: Hive catalogs need uri: thrift://host:port")
         if fmt == "delta" and props.get("type", "path") != "path":
             raise ConfigError(f"catalog {name!r}: only type 'path' is supported for Delta in v0.1")
         catalogs[name] = CatalogConfig(name=name, format=fmt, properties=props)
@@ -172,7 +174,7 @@ def parse_table_ref(raw: str, config: Config) -> TableRef:
     else:
         catalog_name, _, identifier = base.partition(".")
         catalog = config.catalog(catalog_name)
-        if catalog.format != "iceberg":
+        if catalog.format == "delta":
             raise ConfigError(f"{raw!r}: use 'catalog:path' for Delta catalog {catalog_name!r}")
         if "." not in identifier:
             raise ConfigError(f"{raw!r}: expected catalog.namespace.table")
@@ -180,7 +182,9 @@ def parse_table_ref(raw: str, config: Config) -> TableRef:
         raise ConfigError(f"{raw!r}: empty table identifier")
 
     if pin is not None:
-        allowed = {"iceberg": ("snapshot", "ts"), "delta": ("version", "ts")}[catalog.format]
+        allowed = {"iceberg": ("snapshot", "ts"), "delta": ("version", "ts"), "hive": ()}[catalog.format]
+        if catalog.format == "hive":
+            raise ConfigError(f"{raw!r}: Hive tables are not versioned, @{pin.kind}= cannot be used")
         if pin.kind not in allowed:
             raise ConfigError(f"{raw!r}: @{pin.kind}= is not valid for {catalog.format} tables")
     return TableRef(raw=raw, catalog=catalog, identifier=identifier, pin=pin)

@@ -1,6 +1,6 @@
 # lakediff v0.1 specification
 
-Diff any two lakehouse tables (Iceberg, Delta; Hive later), across catalogs and clouds,
+Diff any two lakehouse tables (Iceberg, Delta, Hive), across catalogs and clouds,
 without copying or exporting the data, and explain *where* and *why* they differ.
 
 Primary use case: validating a migration or a replication (e.g. Hive -> Delta, Delta -> Iceberg).
@@ -13,10 +13,11 @@ In v0.1:
 |----------|---------------------------------------------------------------------------|
 | Iceberg  | PyIceberg catalogs (`rest`, `sql`), format v1/v2, position delete files    |
 | Delta    | Tables by path (local, `s3://`, ...) via `deltalake` (delta-rs), deletion vectors |
+| Hive     | v0.2, see section 9: tables from a Hive Metastore, Parquet/ORC/text, non-ACID |
 | Engine   | DuckDB, in-process                                                        |
 | Output   | Human (rich), JSON, Python API (Arrow)                                    |
 
-Out of scope for v0.1: Hive, Unity Catalog, Glue, S3 Tables, pushdown to remote engines,
+Out of scope for v0.1: Unity Catalog, Glue, S3 Tables, pushdown to remote engines,
 Iceberg equality deletes (PyIceberg cannot read them; lakediff fails with exit code 2
 rather than return wrong results), Iceberg v3 deletion vectors.
 
@@ -153,6 +154,46 @@ r.mismatches  # pyarrow.Table: key columns, kind, changed_columns, left, right
 
 `r.mismatches` is capped at `max_rows` (default 10,000); all counts and hints are exact.
 
-## 9. Non-goals for v0.1
+## 9. Hive source (v0.2)
+
+Reads Hive tables registered in a Hive Metastore (HMS), e.g. a Cloudera cluster being migrated.
+
+```yaml
+catalogs:
+  cdh:
+    format: hive
+    uri: thrift://metastore.example.com:9083
+    kerberos: true                   # SASL/GSSAPI, uses the current Kerberos ticket (kinit)
+    kerberos_service_name: hive      # default
+    storage_options: {AWS_ENDPOINT_URL: ..., AWS_REGION: ...}   # for s3/s3a locations
+```
+
+Reference: `<catalog>.<database>.<table>`. Hive tables are not versioned: pins are rejected and
+the version is reported as `unversioned`, i.e. the data as of read time.
+
+- Metadata: `get_table_req` (Hive 2.3, 3.x and 4) and `get_partitions` over Thrift, using the
+  HMS bindings shipped with PyIceberg (`pyiceberg[hive]`).
+- The HMS schema is authoritative: columns are read by name and cast to the declared types;
+  columns missing from a file (added later) are NULL; ORC files written by old Hive versions with
+  `_col0, _col1, ...` names are mapped by position.
+- Partitions are read from each partition's own location (not inferred from the directory
+  layout); partition columns are added with their declared types, and
+  `__HIVE_DEFAULT_PARTITION__` becomes NULL.
+- Files are listed recursively under each location; names starting with `.` or `_` are ignored.
+- Formats: Parquet, ORC, and text (`LazySimpleSerDe`: `field.delim`/`serialization.format`,
+  default `\x01`, `\N` as NULL, values that do not parse become NULL as in Hive). Text tables
+  with complex types, and other formats (Avro, SequenceFile, RCFile, custom SerDes) are rejected.
+- Hive types: tinyint..bigint, boolean, float, double, decimal(p,s), string, varchar(n), char(n)
+  (trailing spaces trimmed), date, timestamp (naive), binary, array, map, struct.
+- Filesystems: `file:`, `s3:`/`s3a:`/`s3n:` (via pyarrow S3), `hdfs:` (pyarrow, needs libhdfs
+  and a Hadoop classpath on the machine), `gs:`.
+- **Transactional (ACID) tables are rejected** (`transactional=true`, including insert-only):
+  their files cannot be read correctly without the metastore's transaction state.
+- Row counts are always scanned: Hive statistics can be stale, especially for external tables.
+
+Tests: unit tests against an in-memory metastore over local files, and integration tests against
+a real HMS (`apache/hive:4.0.1`, run when `LAKEDIFF_HMS_URI` is set; CI starts one).
+
+## 10. Non-goals for v0.1
 
 Distributed execution, sampling, schema migration suggestions, writing results back to a table.

@@ -46,4 +46,8 @@ def open_table(ref: TableRef) -> OpenedTable:
         from lakediff.sources.delta import open_delta
 
         return open_delta(ref)
+    if ref.format == "hive":
+        from lakediff.sources.hive import open_hive
+
+        return open_hive(ref)
     raise ValueError(f"unsupported format {ref.format!r}")

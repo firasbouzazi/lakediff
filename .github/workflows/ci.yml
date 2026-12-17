@@ -26,3 +26,25 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: uv sync
       - run: uv run pytest
+
+  hive-metastore:
+    runs-on: ubuntu-latest
+    services:
+      hms:
+        image: apache/hive:4.0.1
+        env:
+          SERVICE_NAME: metastore
+        ports:
+          - "9083:9083"
+        volumes:
+          # Same path inside and outside the container, so table locations resolve on both sides.
+          - /tmp/lakediff-hms:/tmp/lakediff-hms
+    steps:
+      - run: sudo chmod 777 /tmp/lakediff-hms
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - run: uv run pytest tests/test_hive_metastore.py -v
+        env:
+          LAKEDIFF_HMS_URI: thrift://localhost:9083
+          LAKEDIFF_HMS_WAREHOUSE: /tmp/lakediff-hms

@@ -17,6 +17,7 @@ CONFIG = parse_config(
         "catalogs": {
             "ice": {"format": "iceberg", "type": "rest", "uri": "http://localhost:8181"},
             "lake": {"format": "delta", "type": "path"},
+            "cdh": {"format": "hive", "uri": "thrift://hms:9083"},
         }
     }
 )
@@ -31,6 +32,7 @@ CONFIG = parse_config(
         ("lake:s3://bucket/orders", "delta", "s3://bucket/orders", None),
         ("lake:/data/orders@version=12", "delta", "/data/orders", ("version", "12")),
         ("delta:/tmp/x.y/orders", "delta", "/tmp/x.y/orders", None),
+        ("cdh.sales.orders", "hive", "sales.orders", None),
     ],
 )
 def test_parse_table_ref(raw, fmt, identifier, pin):
@@ -54,6 +56,8 @@ def test_parse_table_ref(raw, fmt, identifier, pin):
         ("lake.sales.orders", "use 'catalog:path'"),
         ("ice.sales.orders@version=3", "not valid for iceberg"),
         ("lake:/p@snapshot=3", "not valid for delta"),
+        ("cdh.sales.orders@snapshot=3", "not versioned"),
+        ("cdh:/path", "Delta catalogs only"),
     ],
 )
 def test_parse_table_ref_errors(raw, message):
@@ -99,7 +103,8 @@ def test_secrets_from_env_accepted():
 @pytest.mark.parametrize(
     ("catalogs", "message"),
     [
-        ({"c": {"format": "hive"}}, "format must be"),
+        ({"c": {"format": "hudi"}}, "format must be"),
+        ({"c": {"format": "hive", "uri": "http://hms:9083"}}, "thrift://"),
         ({"c": {"format": "delta", "type": "unity"}}, "only type 'path'"),
         ({"c": "x"}, "must be a mapping"),
     ],

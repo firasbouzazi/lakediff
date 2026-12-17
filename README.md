@@ -16,8 +16,9 @@ and tells you *where* they differ and *why*: missing rows, duplicate keys, a tim
 shifted by one hour, amounts rounded, NULLs turned into empty strings. Built for validating
 migrations (Hive to Delta, Delta to Iceberg, on-prem to cloud) and replications.
 
-> Status: v0.1, early. Iceberg (PyIceberg catalogs) and Delta (by path) are supported today;
-> Hive, Unity Catalog, Glue and S3 Tables are on the [roadmap](#roadmap).
+> Status: early. Iceberg (PyIceberg catalogs), Delta (by path) and Hive (Hive Metastore,
+> non-ACID tables) are supported today; Unity Catalog, Glue and S3 Tables are on the
+> [roadmap](#roadmap).
 
 ## Install
 
@@ -52,6 +53,12 @@ catalogs:
     type: path
     storage_options:               # passed to delta-rs
       AWS_REGION: eu-west-1
+  cdh:
+    format: hive
+    uri: thrift://metastore.example.com:9083
+    kerberos: true                 # uses your Kerberos ticket (kinit); needs lakediff[hive-kerberos]
+    storage_options:               # for s3/s3a table locations
+      AWS_REGION: eu-west-1
 ```
 
 - Keys other than `format` are passed to PyIceberg as catalog properties (`s3.endpoint`,
@@ -60,6 +67,9 @@ catalogs:
   (`AWS_PROFILE`, instance roles, ...). A literal value in a secret-looking key (`credential`,
   `token`, `*secret*`, `*password*`, ...) is rejected.
 - Delta tables need no catalog: `delta:/path/or/s3://uri` always works.
+- Hive tables are read from their files (Parquet, ORC, text), with the metastore schema as the
+  source of truth. Supported locations: `file:`, `s3:`/`s3a:`, `hdfs:` (needs libhdfs and a
+  Hadoop classpath on the machine running lakediff) and `gs:`. See [Hive tables](#hive-tables).
 
 ### 2. Diff two tables
 
@@ -67,7 +77,14 @@ catalogs:
 lakediff prod_iceberg.sales.orders lake:s3://lake/orders --key order_id
 ```
 
-Tables are referenced as `catalog.namespace.table` (Iceberg) or `catalog:path` (Delta).
+Tables are referenced as `catalog.namespace.table` (Iceberg), `catalog.database.table` (Hive)
+or `catalog:path` (Delta). A Hive to Delta migration check looks like:
+
+```bash
+lakediff cdh.sales.orders lake:s3://lake/orders --key order_id
+```
+
+
 Use several `--key` options (or `--key a,b`) for a composite key.
 
 Example output for a Delta copy of an Iceberg table with a few planted bugs, run with
@@ -97,7 +114,8 @@ lakediff prod_iceberg.sales.orders@snapshot=8421 lake:s3://lake/orders@version=1
 
 `@snapshot=<id>` (Iceberg), `@version=<n>` (Delta), or `@ts=2024-06-01T00:00:00+00:00` for the
 latest snapshot/version at that time. The resolved version is always printed, so every report
-says exactly what was compared.
+says exactly what was compared. Hive tables have no versions: they are reported as
+`@unversioned`, i.e. read as they are at the time of the diff.
 
 ### 4. Tune the comparison
 
@@ -216,6 +234,7 @@ How lakediff relates to neighbouring tools, based on their own documentation:
 |---|---|---|---|---|
 | What it compares | two tables in any supported format/catalog | two tables in SQL databases | two tables (local files, some warehouses) | the same table on two lakeFS refs |
 | Reads Iceberg/Delta natively, with deletes | yes (PyIceberg, delta-rs) | only through a SQL engine that can read them | not as table formats (Parquet, CSV, DuckDB) | Iceberg via a Spark extension, Delta via a server plugin |
+| Reads Hive Metastore tables | yes, from their files (non-ACID) | through a SQL engine (Hive, Trino, ...) | not documented | no |
 | Across formats (Iceberg vs Delta) | yes | if one engine can query both | no | no |
 | Where hashing runs | local DuckDB (pushdown on roadmap) | pushed down to each database | local or warehouse | Spark / lakeFS server |
 | Algorithm | key-hash buckets, row diff in mismatched buckets | recursive segment checksums, or a join in one database | join-based diff | `EXCEPT` queries (Iceberg), table history (Delta) |
@@ -226,17 +245,38 @@ Choose reladiff if both tables already sit in SQL databases and you need pushdow
 lakeFS if your data is versioned in lakeFS and you are comparing branches. lakediff is aimed at
 cross-format, cross-catalog lakehouse validation.
 
-## Limitations (v0.1)
+## Hive tables
+
+- The metastore schema wins: file columns are matched by name (case-insensitive) and cast to the
+  declared types; columns added after a file was written read as NULL; old ORC files with
+  `_col0, _col1, ...` names are matched by position; `char(n)` values are right-trimmed.
+- Each partition is read from its own location, so partitions outside the table directory and
+  per-partition formats work. Partition columns get their declared types;
+  `__HIVE_DEFAULT_PARTITION__` is NULL.
+- Text tables (`LazySimpleSerDe`) honour `field.delim` and `serialization.null.format`; short
+  rows are padded with NULL and values that do not parse become NULL, as Hive does. Gzip and
+  other compressed text files are detected by extension.
+- Files and directories starting with `.` or `_` (`_SUCCESS`, `.hive-staging*`) are ignored;
+  subdirectories such as `HIVE_UNION_SUBDIR_1` are read.
+- Row counts are always scanned: Hive statistics can be stale.
+
+## Limitations
 
 - Iceberg equality deletes cannot be read by PyIceberg: lakediff stops with exit code 2 rather
   than report wrong results. Iceberg v3 deletion vectors are not supported yet.
 - Delta tables are referenced by path only (no Unity Catalog yet).
+- Hive transactional (ACID) tables, including insert-only ones, are rejected: their delta
+  directories cannot be read correctly without the metastore's transaction state. Also not yet
+  supported: views, Avro/SequenceFile/RCFile/custom SerDes, text tables with complex types or
+  `escape.delim`, Spark datasource tables without a Hive-compatible schema.
+- Hive partitions are not pruned by `where` yet: every partition is read.
 - Nested types are compared as values; type changes inside them are not classified.
 - `where` is applied after reading, not pushed down to the readers.
 
 ## Roadmap
 
-- Hive / Cloudera (Hive Metastore + ORC/Parquet), Unity Catalog, AWS Glue, S3 Tables
+- Hive ACID tables, partition pruning, WebHDFS/HttpFS access
+- Unity Catalog, AWS Glue, S3 Tables
 - Pushdown of the bucket checksums to Athena, Databricks SQL and Trino
 - Predicate and column pushdown for `where`
 - Airflow operator and a GitHub Action
@@ -253,8 +293,11 @@ make lint      # ruff check + format check
 ```
 
 ```bash
-make test      # unit tests + integration tests on local Iceberg (SQLite catalog) and Delta tables
+make test      # unit tests + integration tests on local Iceberg (SQLite catalog), Delta and Hive files
 ```
+
+Integration tests against a real Hive Metastore run when `LAKEDIFF_HMS_URI` is set (CI starts
+`apache/hive:4.0.1`); see the docstring of `tests/test_hive_metastore.py`.
 
 See [SPEC.md](SPEC.md) for the v0.1 specification.
 
