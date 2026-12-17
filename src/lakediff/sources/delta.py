@@ -1,0 +1,56 @@
+"""Delta source via delta-rs. Deletion vectors are applied by delta-rs' DataFusion scan."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import pyarrow as pa
+
+from lakediff.config import TableRef, expand_env
+from lakediff.errors import SourceError
+from lakediff.sources import OpenedTable, normalize_schema
+
+
+def open_delta(ref: TableRef) -> OpenedTable:
+    from deltalake import DeltaTable
+
+    storage_options = {
+        k: str(v) for k, v in expand_env(ref.catalog.properties.get("storage_options") or {}).items()
+    }
+    path = ref.identifier
+    try:
+        if ref.pin is not None and ref.pin.kind == "version":
+            dt = DeltaTable(path, version=ref.pin.as_int(), storage_options=storage_options or None)
+        else:
+            dt = DeltaTable(path, storage_options=storage_options or None)
+            if ref.pin is not None:  # ts
+                dt.load_as_version(ref.pin.as_datetime())
+    except Exception as e:
+        raise SourceError(f"{ref.raw}: cannot open Delta table: {e}") from e
+
+    version = dt.version()
+    schema = pa.schema(dt.schema().to_arrow())
+
+    # dt.count() sums per-file numRecords stats minus deletion-vector cardinalities;
+    # it is exact only if every file has stats.
+    add_actions = pa.table(dt.get_add_actions(flatten=True))
+    if add_actions.num_rows == 0:
+        row_count: int | None = 0
+    elif add_actions["num_records"].null_count == 0:
+        row_count = dt.count()
+    else:
+        row_count = None
+
+    def read(columns: Sequence[str] | None) -> pa.RecordBatchReader:
+        try:
+            return pa.RecordBatchReader.from_stream(dt.scan(columns=list(columns) if columns else None))
+        except Exception as e:
+            raise SourceError(f"{ref.raw}: cannot read Delta table: {e}") from e
+
+    return OpenedTable(
+        ref=ref,
+        version=f"version={version}",
+        schema=normalize_schema(schema),
+        metadata_row_count=row_count,
+        _read=read,
+    )
