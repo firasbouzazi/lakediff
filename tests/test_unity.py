@@ -31,6 +31,7 @@ class FakeUnity:
         self.errors: dict[str, tuple[int, dict]] = {}  # path prefix -> (status, body)
         self.requests: list[dict] = []
         self.oauth_token = "m2m-token"
+        self.warehouse = None  # a fakewarehouse.FakeWarehouse serving the SQL Statement API
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -70,6 +71,16 @@ class FakeUnity:
                     )
                 if self.path == f"{API}/temporary-table-credentials":
                     return self._reply(200, fake.credentials)
+                if fake.warehouse is not None and self.path.startswith(("/api/2.0/sql/", "/files/")):
+                    status, content_type, data = fake.warehouse.handle(
+                        method, self.path, body, dict(self.headers), fake.uri
+                    )
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return None
                 return self._reply(400, {"error_code": "INVALID_ARGUMENT", "message": self.path})
 
             def do_GET(self) -> None:

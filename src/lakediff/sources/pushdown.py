@@ -23,7 +23,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 
-from lakediff.checksum import hive_string
+from lakediff.checksum import hive_ident, hive_string
 from lakediff.sources.pruning import parse_where, predicate_text, render_terms
 
 _OPS = {
@@ -341,7 +341,24 @@ def _hive_literal(value: Any, t: pa.DataType) -> str:
     return hive_string(str(value))
 
 
-def to_hiveql(pushdown: Pushdown, column: Callable[[str], str]) -> str:
+def _spark_literal(value: Any, t: pa.DataType) -> str:
+    if isinstance(value, dt.datetime):
+        if value.tzinfo is not None:  # a timestamp column: the literal is UTC (see build_pushdown)
+            return f"TIMESTAMP '{value.astimezone(dt.UTC).replace(tzinfo=None).isoformat(sep=' ')}+00:00'"
+        return f"TIMESTAMP_NTZ '{value.isoformat(sep=' ')}'"
+    return _hive_literal(value, t)
+
+
+def to_spark_sql(pushdown: Pushdown) -> str:
+    """The pushed terms in Spark SQL (Databricks)."""
+    return to_hiveql(pushdown, hive_ident, literal=_spark_literal)
+
+
+def to_hiveql(
+    pushdown: Pushdown,
+    column: Callable[[str], str],
+    literal: Callable[[Any, pa.DataType], str] = _hive_literal,
+) -> str:
     """The pushed terms in HiveQL; ``column`` renders a column as lakediff reads it."""
     schema = pushdown.schema
 
@@ -349,10 +366,10 @@ def to_hiveql(pushdown: Pushdown, column: Callable[[str], str]) -> str:
         if isinstance(term, Cmp):
             t = schema.field(term.column).type
             op = "<>" if term.op == "!=" else term.op
-            return f"{column(term.column)} {op} {_hive_literal(term.value, t)}"
+            return f"{column(term.column)} {op} {literal(term.value, t)}"
         if isinstance(term, In):
             t = schema.field(term.column).type
-            values = ", ".join(_hive_literal(v, t) for v in term.values)
+            values = ", ".join(literal(v, t) for v in term.values)
             return f"{column(term.column)} {'NOT IN' if term.negated else 'IN'} ({values})"
         if isinstance(term, IsNull):
             return f"{column(term.column)} IS {'NOT NULL' if term.negated else 'NULL'}"

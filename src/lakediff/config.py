@@ -161,6 +161,16 @@ def _check_unity(name: str, props: dict[str, Any]) -> None:
         raise ConfigError(f"catalog {name!r}: use either token or client_id/client_secret, not both")
     if bool(props.get("client_id")) != bool(props.get("client_secret")):
         raise ConfigError(f"catalog {name!r}: OAuth needs both client_id and client_secret")
+    checksums = str(props.get("checksums", "local")).lower()
+    if checksums not in ("local", "databricks_sql"):
+        raise ConfigError(
+            f"catalog {name!r}: checksums must be 'local' or 'databricks_sql', got {checksums!r}"
+        )
+    if checksums == "databricks_sql" and not props.get("warehouse_id"):
+        raise ConfigError(f"catalog {name!r}: checksums: databricks_sql needs warehouse_id (a SQL warehouse)")
+    timeout = props.get("statement_timeout", 1)
+    if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
+        raise ConfigError(f"catalog {name!r}: statement_timeout must be a number of seconds > 0")
     if not isinstance(props.get("credential_vending", True), bool):
         raise ConfigError(f"catalog {name!r}: credential_vending must be true or false")
     if not isinstance(props.get("storage_options") or {}, dict):

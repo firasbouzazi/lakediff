@@ -198,4 +198,16 @@ def open_unity(ref: TableRef) -> OpenedTable:
             raise SourceError(f"{raw}: Unity Catalog returned no table_id, cannot request credentials")
         credentials = client.temporary_table_credentials(str(table["table_id"]), full_name)
         options.update(vended_storage_options(credentials, raw))
-    return open_delta_location(ref, location, options)
+    opened = open_delta_location(ref, location, options)
+    if str(props.get("checksums", "local")).lower() == "databricks_sql":
+        from lakediff.sources.databricks_sql import (
+            DEFAULT_STATEMENT_TIMEOUT,
+            DatabricksChecksums,
+            StatementClient,
+        )
+
+        timeout = float(props.get("statement_timeout", DEFAULT_STATEMENT_TIMEOUT))
+        statements = StatementClient(client, str(props["warehouse_id"]), timeout)
+        version = int(opened.version.removeprefix("version="))
+        opened.remote = DatabricksChecksums(statements, full_name, version, opened.schema)
+    return opened

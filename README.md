@@ -73,6 +73,8 @@ catalogs:
     token: ${DATABRICKS_TOKEN}     # or client_id/client_secret for a service principal
     storage_options:               # merged under the temporary credentials Unity Catalog vends
       AWS_REGION: eu-west-1
+    # checksums: databricks_sql    # have a SQL warehouse compute the checksums
+    # warehouse_id: 1234567890abcdef
   aws:
     format: glue                   # needs lakediff[glue]
     region: eu-west-1
@@ -270,8 +272,10 @@ staging area or written back (it is read-only on both sides). In v0.1 the hashin
 in-process DuckDB, so the column values do stream to the machine running lakediff; run it close
 to the data (same region or VPC) for large tables. For Hive tables, HiveServer2 can compute the
 checksums itself: only the 1,024 bucket totals and the rows of the buckets that differ leave the
-cluster (see [Checksums computed by HiveServer2](#checksums-computed-by-hiveserver2)). Databricks
-SQL, Trino and Athena are next.
+cluster (see [Checksums computed by HiveServer2](#checksums-computed-by-hiveserver2)); for Unity
+Catalog tables, a Databricks SQL warehouse can (see
+[Checksums computed by Databricks SQL](#checksums-computed-by-databricks-sql)). Trino and Athena
+are next.
 
 ## Comparison
 
@@ -435,6 +439,56 @@ path.
     token: ${DATABRICKS_TOKEN}
   ```
 
+### Checksums computed by Databricks SQL
+
+With `checksums: databricks_sql` and a `warehouse_id`, a Databricks SQL warehouse computes the
+bucket checksums of the catalog's tables, with the same definition as HiveServer2, so a Cloudera
+Hive table and its Databricks copy can be compared without either table leaving its platform:
+only 1,024 bucket totals per side cross the network, then the rows of the buckets that differ.
+
+```yaml
+  dbx:
+    format: unity
+    uri: https://dbc-1234abcd.cloud.databricks.com
+    token: ${DATABRICKS_TOKEN}
+    checksums: databricks_sql
+    warehouse_id: 1234567890abcdef    # SQL warehouse ID (Compute > SQL warehouses > Connection details)
+    statement_timeout: 3600           # seconds to wait for a statement (default 3600)
+```
+
+The token needs `CAN USE` on the warehouse and `SELECT` on the table. The query reads exactly the
+version lakediff resolved (`VERSION AS OF <n>`), so `@version=` and `@ts=` pins hold. Statements
+go through the SQL Statement Execution API; only `SELECT` statements are sent, and a statement is
+cancelled if lakediff stops waiting.
+
+Hive (checksums in HiveServer2) against Delta (checksums in a SQL warehouse), 1,000,000 rows, one
+changed:
+
+```
+$ lakediff cdh.bench.orders dbx.main.sales.orders --key order_id
+cdh.bench.orders@unversioned vs dbx.main.sales.orders@version=0
+PASS  schema identical (6 columns)
+PASS  1,000,000 rows on both sides (scan)
+      left: checksums computed by HiveServer2
+      left: fetched 971 rows (1 bucket) from HiveServer2
+      right: checksums computed by Databricks SQL
+      right: fetched 971 rows (1 bucket) from Databricks SQL
+DIFF  1 / 1,024 buckets differ -> 1 row
+      1 changed
+WARN  `amount` differs on 1 row  <- NULL on the right only
+      e.g. order_id=424242: 971.83 -> NULL
+DIFF  tables differ
+```
+
+That run used the Hive 4 test containers and, on the Databricks side, open-source Spark 4.0 with
+Delta behind a stand-in for the Statement Execution API (31 s on one machine). It has not been run
+against a Databricks workspace: Photon is assumed to print values as Spark does, and where it
+does not, buckets only look different and are settled by fetching their rows, so results stay
+correct. Falls back to a local read, with a note: arrays, maps, structs, interval and variant
+columns, `timestamp_ntz` columns with a `timezone` rule other than UTC, and `where` predicates
+that do not translate exactly. The table is still opened with delta-rs for its version and
+schema, so storage access (credential vending or `storage_options`) is still needed.
+
 ## AWS Glue tables
 
 A `glue` catalog reads tables registered in the AWS Glue Data Catalog. Install the extra first:
@@ -488,6 +542,9 @@ DIFF  tables differ
   source is tested against moto, not a real AWS account.
 - Checksums computed by HiveServer2: arrays, maps, structs and `timestamp with local time zone`
   columns, and `where` predicates with functions, make lakediff read the table itself.
+- Checksums computed by Databricks SQL need a Databricks workspace (the open-source Unity Catalog
+  server has no SQL endpoint) and still need storage access for the table's metadata. They are
+  tested on open-source Spark 4.0, not on Databricks or Photon.
 - Hive and Glue partitions are listed in full from the catalog before pruning, which can take a while
   for tables with hundreds of thousands of partitions.
 
@@ -495,7 +552,8 @@ DIFF  tables differ
 
 - WebHDFS/HttpFS access for Hive files
 - S3 Tables, Lake Formation credential vending for Glue
-- Bucket checksums computed by Databricks SQL, Trino and Athena (HiveServer2 is done)
+- Bucket checksums computed by Trino and Athena (HiveServer2 and Databricks SQL are done)
+- Unity Catalog tables opened through the SQL warehouse only, without storage access
 - Airflow operator and a GitHub Action
 - HTML report
 

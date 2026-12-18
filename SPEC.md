@@ -423,6 +423,40 @@ only their buckets fetched; `where`, partitions (including the default partition
 normalization rule. The DuckDB emulation of `Double.toString` is checked against a reference
 implementation on random doubles.
 
-## 13. Non-goals for v0.1
+## 13. Checksums computed by a Databricks SQL warehouse (v0.4)
+
+A `unity` catalog with `checksums: databricks_sql` and `warehouse_id: <id>` has a Databricks
+SQL warehouse compute the bucket checksums of its tables (section 12, same definition), and
+fetch the rows of mismatched buckets. Default: `checksums: local`. It needs a Databricks
+workspace: the open-source Unity Catalog server has no SQL endpoint.
+
+- The table is still opened with delta-rs (metadata only: version, schema, row count), so the
+  query reads exactly the version lakediff resolved: `FROM `cat`.`sch`.`t` VERSION AS OF <n>`.
+  Storage access (credential vending or `storage_options`) is therefore still needed.
+- Statements go through the SQL Statement Execution API (`POST /api/2.0/sql/statements`, polled
+  until done, cancelled if lakediff stops waiting), authenticated like the catalog (`token`, or
+  OAuth M2M). The checksum query returns `INLINE` / `JSON_ARRAY` results; fetched rows use
+  `EXTERNAL_LINKS` / `ARROW_STREAM` (downloaded without the workspace token, as the API
+  requires) and are cast to the table's schema. `statement_timeout` (seconds, default 3600)
+  bounds the wait. Only `SELECT` statements are sent.
+- Spark SQL agrees with Hive on the functions used (`md5`, `conv`, `octet_length`, `pmod`, `cast
+  ... as string` for numbers, booleans, dates, decimals; Java's `Double.toString` for doubles;
+  `round(x * 10^d, 0)` half away from zero), checked on Spark 4.0 with ANSI mode. Differences:
+  - Delta `timestamp` (with time zone) prints in the session time zone, which the API cannot
+    set; the UTC text is built from `unix_micros()` with integer arithmetic instead.
+  - `timestamp_ntz` prints like Hive. With a `timezone` rule other than UTC it falls back to a
+    local read (Spark's time zone conversions of NTZ values go through the session time zone).
+- `where` is translated as for Hive (column-vs-literal terms only, completely); literals for
+  `timestamp` columns are UTC (`TIMESTAMP '...+00:00'`), for `timestamp_ntz` columns
+  `TIMESTAMP_NTZ '...'`.
+- Fallback to a local read, with a note: as in section 12, plus `timestamp_ntz` with a non-UTC
+  `timezone` rule and interval or variant columns.
+
+Not tested against Databricks itself (no workspace in CI): the SQL is checked by running it on
+open-source Spark 4.0 with Delta behind a fake Statement Execution API that follows the
+documented request and response shapes. Photon (Databricks' native engine) is assumed to
+print values as Spark does; where it does not, buckets only look different (section 12).
+
+## 14. Non-goals for v0.1
 
 Distributed execution, sampling, schema migration suggestions, writing results back to a table.

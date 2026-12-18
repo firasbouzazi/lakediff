@@ -35,9 +35,16 @@ jobs:
         run: |
           mkdir -p /tmp/lakediff-hms && chmod 777 /tmp/lakediff-hms
           docker compose -f tests/docker-compose.hive.yml up -d
+      - uses: actions/setup-java@v4  # Spark, for the Hive vs Databricks test
+        with:
+          distribution: temurin
+          java-version: "17"
       - uses: astral-sh/setup-uv@v6
       - run: uv sync
-      - run: uv run pytest tests/test_hive_metastore.py tests/test_hiveserver2_integration.py tests/test_hive_checksums_integration.py -v
+      - run: >-
+          uv run --with pyspark==4.0.1 --with delta-spark==4.0.0 pytest -v
+          tests/test_hive_metastore.py tests/test_hiveserver2_integration.py
+          tests/test_hive_checksums_integration.py tests/test_cross_engine_integration.py
         env:
           LAKEDIFF_HMS_URI: thrift://localhost:9083
           LAKEDIFF_HMS_WAREHOUSE: /tmp/lakediff-hms
@@ -45,6 +52,21 @@ jobs:
       - name: Hive logs
         if: failure()
         run: docker compose -f tests/docker-compose.hive.yml logs --tail 200
+
+  databricks-sql:
+    # The SQL generated for Databricks SQL warehouses, run on open-source Spark + Delta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - run: >-
+          uv run --with pyspark==4.0.1 --with delta-spark==4.0.0 pytest -v
+          tests/test_databricks_sql_integration.py
 
   unity:
     runs-on: ubuntu-latest

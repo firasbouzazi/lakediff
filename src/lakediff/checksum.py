@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
+import pyarrow as pa
+
 from lakediff.normalize import Rules, tolerance_decimals
 
 # Text length of a timestamp up to and including the kept fraction digits, per precision rule.
@@ -199,3 +201,106 @@ def hive_bucket(key_text: str, buckets: int) -> str:
 
 def hive_hash_part(h: str, part: int) -> str:
     return f"cast(conv(substr({h}, {1 + 8 * part}, 8), 16, 10) as bigint)"
+
+
+# --- Spark SQL (Databricks) ---------------------------------------------------------------
+# The same functions as HiveQL (md5, conv, octet_length, pmod, concat): hive_encode,
+# hive_bucket and hive_hash_part apply as they are. Column types come from the Delta schema.
+
+_MICROS_PER_DAY = 86_400_000_000
+
+
+def _spark_utc_text(x: str) -> str:
+    """yyyy-MM-dd HH:mm:ss.ffffff000 of a Spark TIMESTAMP in UTC, whatever the session time zone."""
+    m = f"unix_micros({x})"
+    tod = f"pmod({m}, {_MICROS_PER_DAY})"
+    day = f"cast(({m} - {tod}) div {_MICROS_PER_DAY} as int)"
+
+    def two(expr: str) -> str:
+        return f"lpad(cast({expr} as string), 2, '0')"
+
+    return (
+        f"concat(cast(date_from_unix_date({day}) as string), ' ', {two(f'{tod} div 3600000000')}, ':', "
+        f"{two(f'pmod({tod} div 60000000, 60)')}, ':', {two(f'pmod({tod} div 1000000, 60)')}, '.', "
+        f"lpad(cast(pmod({tod}, 1000000) as string), 6, '0'), '000')"
+    )
+
+
+def spark_text(name: str, arrow_type: pa.DataType, duck_type: str, rules: Rules) -> str:
+    """Canonical text, in Spark SQL, of Delta column ``name`` normalized and cast to ``duck_type``."""
+    a, t = arrow_type, duck_type.upper()
+    x = hive_ident(name)
+    is_string = pa.types.is_string(a) or pa.types.is_large_string(a) or pa.types.is_string_view(a)
+    if pa.types.is_nested(a) or not (
+        is_string
+        or pa.types.is_integer(a)
+        or pa.types.is_floating(a)
+        or pa.types.is_decimal(a)
+        or pa.types.is_boolean(a)
+        or pa.types.is_date(a)
+        or pa.types.is_timestamp(a)
+        or pa.types.is_binary(a)
+        or pa.types.is_large_binary(a)
+    ):
+        raise Unsupported(f"column {name} of type {a}")
+    numeric = pa.types.is_integer(a) or pa.types.is_decimal(a)
+    if is_string:
+        if rules.trim_strings:
+            x = f"trim({x})"
+        if rules.null_equals_empty_string:
+            x = f"if({x} = '', NULL, {x})"
+    naive = pa.types.is_timestamp(a) and a.tz is None
+    if naive and rules.timezone.upper() != "UTC":
+        raise Unsupported(f"column {name}: timestamp_ntz with the timezone rule {rules.timezone}")
+
+    if t == "BOOLEAN" and pa.types.is_boolean(a):
+        return f"if({x} IS NULL, NULL, if({x}, 'true', 'false'))"
+    if t in _INTEGER_TYPES and pa.types.is_integer(a):
+        return f"cast({x} as string)"
+    m = re.fullmatch(r"DECIMAL\((\d+),\s*(\d+)\)", t)
+    if m and numeric:
+        return f"cast(cast({x} as decimal({m.group(1)},{m.group(2)})) as string)"
+    if t in ("FLOAT", "DOUBLE", "REAL") and (numeric or pa.types.is_floating(a)):
+        x = f"cast({x} as double)"
+        if rules.float_tolerance is not None:
+            x = f"round({x} * {_scale_hive(rules)}, 0)"
+        return f"cast({x} as string)"
+    if t == "VARCHAR":
+        return x if is_string else f"cast({x} as string)"
+    if t == "DATE" and pa.types.is_date(a):
+        return f"cast({x} as string)"
+    if t.startswith("TIMESTAMP") and (pa.types.is_timestamp(a) or pa.types.is_date(a)):
+        if pa.types.is_timestamp(a) and a.tz is not None:
+            full = _spark_utc_text(x)
+        else:
+            s = f"cast({x if naive else f'cast({x} as timestamp_ntz)'} as string)"
+            full = f"rpad(if(instr({s}, '.') = 0, concat({s}, '.'), {s}), {_TIMESTAMP_LEN}, '0')"
+        if rules.timestamp_precision:
+            keep = _TIMESTAMP_KEEP[rules.timestamp_precision]
+            full = f"rpad(substr({full}, 1, {keep}), {_TIMESTAMP_LEN}, '0')"
+        return full
+    if t == "BLOB" and (pa.types.is_binary(a) or pa.types.is_large_binary(a)):
+        return f"base64({x})"
+    raise Unsupported(f"column {name}: {a} compared as {duck_type}")
+
+
+# --- Queries (HiveQL and Spark SQL) -------------------------------------------------------
+
+_B, _H = "`__lakediff_b`", "`__lakediff_h`"  # not to clash with the table's columns
+
+
+def checksum_query(bucket: str, row_hash: str, source: str) -> str:
+    """Per bucket: rows and the sums of the two hash parts."""
+    return (
+        f"SELECT {_B}, count(*), sum({hive_hash_part(_H, 0)}), sum({hive_hash_part(_H, 1)}) "
+        f"FROM (SELECT {bucket} AS {_B}, {row_hash} AS {_H} FROM {source}) x GROUP BY {_B}"
+    )
+
+
+def fetch_query(columns: Sequence[str], bucket: str, source: str, buckets: Sequence[int] | None) -> str:
+    """The columns and the bucket of every row in ``buckets`` (all rows if None)."""
+    cols = ", ".join(hive_ident(c) for c in columns)
+    sql = f"SELECT {cols}, {_B} FROM (SELECT {cols}, {bucket} AS {_B} FROM {source}) x"
+    if buckets is not None:
+        sql += f" WHERE {_B} IN ({', '.join(str(int(b)) for b in buckets)})"
+    return sql

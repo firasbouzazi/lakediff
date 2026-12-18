@@ -9,10 +9,11 @@ import pyarrow as pa
 
 from lakediff.checksum import (
     Unsupported,
+    checksum_query,
+    fetch_query,
     hive_bucket,
     hive_column,
     hive_encode,
-    hive_hash_part,
     hive_ident,
     hive_text,
 )
@@ -23,7 +24,6 @@ from lakediff.sources.pushdown import build_pushdown, to_hiveql
 BUCKET_COLUMN = "__bucket"
 # Above this many mismatched buckets, fetch the whole table rather than a long IN list.
 MAX_FETCHED_BUCKETS = 512
-_B, _H = "`__lakediff_b`", "`__lakediff_h`"  # not to clash with the table's columns
 
 
 class HiveServer2Checksums:
@@ -65,19 +65,12 @@ class HiveServer2Checksums:
         self.request = request
 
     def checksum_query(self) -> str:
-        return (
-            f"SELECT {_B}, count(*), sum({hive_hash_part(_H, 0)}), sum({hive_hash_part(_H, 1)}) "
-            f"FROM (SELECT {self.bucket} AS {_B}, {self.row_hash} AS {_H} FROM {self.source}) x GROUP BY {_B}"
-        )
+        return checksum_query(self.bucket, self.row_hash, self.source)
 
     def fetch_query(self, buckets: Sequence[int] | None) -> str:
         if self.request is None:
             raise RuntimeError("prepare() first")
-        cols = ", ".join(hive_ident(c) for c in self.request.columns)
-        sql = f"SELECT {cols}, {_B} FROM (SELECT {cols}, {self.bucket} AS {_B} FROM {self.source}) x"
-        if buckets is not None:
-            sql += f" WHERE {_B} IN ({', '.join(str(int(b)) for b in buckets)})"
-        return sql
+        return fetch_query(self.request.columns, self.bucket, self.source, buckets)
 
     def checksums(self) -> list[tuple[int, int, int, int]]:
         rows = run_query(self.cfg, self.checksum_query())
