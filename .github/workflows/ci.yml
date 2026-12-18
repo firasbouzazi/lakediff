@@ -31,9 +31,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Start Hive Metastore and HiveServer2
+      - name: Start Hive Metastore, HiveServer2, Trino and an Iceberg REST catalog
         run: |
-          mkdir -p /tmp/lakediff-hms && chmod 777 /tmp/lakediff-hms
+          mkdir -p /tmp/lakediff-hms/rest && chmod -R 777 /tmp/lakediff-hms
           docker compose -f tests/docker-compose.hive.yml up -d
       - uses: actions/setup-java@v4  # Spark, for the Hive vs Databricks test
         with:
@@ -41,14 +41,24 @@ jobs:
           java-version: "17"
       - uses: astral-sh/setup-uv@v6
       - run: uv sync
+      - name: Wait for Trino
+        run: |
+          for i in $(seq 90); do
+            curl -sf localhost:8085/v1/info | grep -q '"starting":false' && exit 0
+            sleep 2
+          done
+          exit 1
       - run: >-
           uv run --with pyspark==4.0.1 --with delta-spark==4.0.0 pytest -v
           tests/test_hive_metastore.py tests/test_hiveserver2_integration.py
           tests/test_hive_checksums_integration.py tests/test_cross_engine_integration.py
+          tests/test_trino_integration.py
         env:
           LAKEDIFF_HMS_URI: thrift://localhost:9083
           LAKEDIFF_HMS_WAREHOUSE: /tmp/lakediff-hms
           LAKEDIFF_HS2_HOST: localhost
+          LAKEDIFF_TRINO_URI: http://localhost:8085
+          LAKEDIFF_ICEBERG_REST_URI: http://localhost:8181
       - name: Hive logs
         if: failure()
         run: docker compose -f tests/docker-compose.hive.yml logs --tail 200

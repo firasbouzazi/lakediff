@@ -546,9 +546,15 @@ def open_hive(
 
 
 def _remote_checksums(props: dict[str, Any], table: HiveTable, schema: pa.Schema) -> Any:
-    """HiveServer2 checksums when the catalog asks for them (SPEC.md section 12)."""
+    """HiveServer2 or Trino checksums when the catalog asks for them (SPEC.md sections 12, 14)."""
+    checksums = str(props.get("checksums", "local")).lower()
+    if checksums == "trino" and props.get("trino"):
+        from lakediff.sources.trino import TrinoChecksums, TrinoClient
+
+        client = TrinoClient(props["trino"], hive=True)
+        return TrinoChecksums(client, table.database, table.name, normalize_schema(schema))
     hs2 = props.get("hiveserver2")
-    if str(props.get("checksums", "local")).lower() != "hiveserver2" or not hs2:
+    if checksums != "hiveserver2" or not hs2:
         return None
     from lakediff.sources.hivechecksums import HiveServer2Checksums
 

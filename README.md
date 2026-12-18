@@ -34,6 +34,9 @@ or with pip:
 pip install git+https://github.com/firasbouzazi/lakediff
 ```
 
+Optional extras: `glue` (AWS Glue catalogs), `trino` (checksums computed by Trino),
+`hive-kerberos`, e.g. `pip install 'lakediff[trino] @ git+https://github.com/firasbouzazi/lakediff'`.
+
 ## Usage guide
 
 ### 1. Declare your catalogs
@@ -48,6 +51,7 @@ catalogs:
     uri: https://catalog.example.com
     warehouse: s3://warehouse/
     credential: "${ICEBERG_CREDENTIAL}"
+    # checksums: trino             # have Trino compute the checksums (needs a trino block)
   lake:
     format: delta
     type: path
@@ -274,8 +278,9 @@ to the data (same region or VPC) for large tables. For Hive tables, HiveServer2 
 checksums itself: only the 1,024 bucket totals and the rows of the buckets that differ leave the
 cluster (see [Checksums computed by HiveServer2](#checksums-computed-by-hiveserver2)); for Unity
 Catalog tables, a Databricks SQL warehouse can (see
-[Checksums computed by Databricks SQL](#checksums-computed-by-databricks-sql)). Trino and Athena
-are next.
+[Checksums computed by Databricks SQL](#checksums-computed-by-databricks-sql)); for Hive and
+Iceberg tables, Trino can (see [Checksums computed by Trino](#checksums-computed-by-trino)).
+Athena is next.
 
 ## Comparison
 
@@ -287,7 +292,7 @@ How lakediff relates to neighbouring tools, based on their own documentation:
 | Reads Iceberg/Delta natively, with deletes | yes (PyIceberg, delta-rs) | only through a SQL engine that can read them | not as table formats (Parquet, CSV, DuckDB) | Iceberg via a Spark extension, Delta via a server plugin |
 | Reads Hive Metastore tables | yes, from their files, or HiveServer2 for ACID tables and views | through a SQL engine (Hive, Trino, ...) | not documented | no |
 | Across formats (Iceberg vs Delta) | yes | if one engine can query both | no | no |
-| Where hashing runs | local DuckDB (pushdown on roadmap) | pushed down to each database | local or warehouse | Spark / lakeFS server |
+| Where hashing runs | local DuckDB, or pushed to HiveServer2, Databricks SQL or Trino | pushed down to each database | local or warehouse | Spark / lakeFS server |
 | Algorithm | key-hash buckets, row diff in mismatched buckets | recursive segment checksums, or a join in one database | join-based diff | `EXCEPT` queries (Iceberg), table history (Delta) |
 | Explains differences | pattern hints per column | no | which columns and slices changed | no |
 | Maturity | v0.1 | mature fork of Datafold's data-diff | young | part of a mature product |
@@ -411,6 +416,71 @@ Measured on one machine with the Hive 4 test containers, 1,000,000 rows, one cha
 The Hive query took 10.8 s of that on a single container; on a cluster it runs in parallel next
 to the data. Use it when the files are not reachable from where lakediff runs, for ACID tables
 (which always go through HiveServer2), or when the table is too large to move.
+
+### Checksums computed by Trino
+
+With `checksums: trino` and a `trino` block, a Trino (or Starburst) cluster computes the bucket
+checksums of a `hive` or `iceberg` catalog's tables, with the same definition as HiveServer2 and
+Databricks SQL. `trino.catalog` names the Trino catalog that serves the same metastore or Iceberg
+catalog; tables map by name (`cdh.sales.orders` is `hive.sales.orders` in Trino). Install the
+extra: `pip install 'lakediff[trino]'`.
+
+```yaml
+  lake_iceberg:
+    format: iceberg
+    type: rest
+    uri: https://catalog.example.com
+    checksums: trino
+    trino:
+      host: trino.example.com
+      port: 443
+      http_scheme: https            # default http (port 8080)
+      catalog: iceberg              # the Trino catalog serving these tables
+      user: lakediff
+      password: ${TRINO_PASSWORD}   # basic auth; or token: ${TRINO_TOKEN} (JWT); https only
+      session_properties: {}        # passed as they are
+```
+
+The user needs `SELECT` on the table. Iceberg queries read exactly the snapshot lakediff
+resolved (`FOR VERSION AS OF <id>`), so `@snapshot=` and `@ts=` pins hold. For Hive catalogs
+lakediff sets the session property `<catalog>.timestamp_precision = 'NANOSECONDS'`: Trino's Hive
+connector reads timestamps to the millisecond otherwise. If a timestamp column is still read with
+fewer digits than lakediff reads (a `session_properties` value wins), that table is read locally,
+with a note.
+
+A Hive table migrated to Iceberg by Trino (`CREATE TABLE ... AS SELECT`), then one amount set to
+NULL; 1,000,000 rows, both sides computed remotely:
+
+```
+$ lakediff cdh.bench.orders ice.bench.orders --key order_id
+cdh.bench.orders@unversioned vs ice.bench.orders@snapshot=4982288245381957702
+PASS  schema compatible (1 type compatible)
+      `created_at` timestamp[us] -> timestamp[us, tz=UTC] (compatible)
+PASS  1,000,000 rows on both sides (scan)
+      left: checksums computed by HiveServer2
+      left: fetched 971 rows (1 bucket) from HiveServer2
+      right: checksums computed by Trino
+      right: fetched 971 rows (1 bucket) from Trino
+DIFF  1 / 1,024 buckets differ -> 1 row
+      1 changed
+WARN  `amount` differs on 1 row  <- NULL on the right only
+      e.g. order_id=424242: 971.83 -> NULL
+DIFF  tables differ
+```
+
+Measured with the test containers (Hive 4, Trino 478, one machine):
+
+| Hive side | Iceberg side | time |
+|---|---|---|
+| files read directly | files read directly | 1.5 s |
+| `checksums: hiveserver2` | `checksums: trino` | 20.2 s |
+| `checksums: trino` | `checksums: trino` | 11.4 s |
+
+Local reads win on one machine; the remote modes are for tables too large to move, or files
+lakediff cannot reach. The checked values are the ones Trino reads. A migration through Trino
+without the timestamp session property keeps only milliseconds; lakediff reports those rows as
+changed. Falls back to a local read, with a note: `time`, `uuid`, `json` and nested columns, and
+`where` predicates that do not translate exactly.
 
 ## Unity Catalog tables
 
@@ -545,6 +615,8 @@ DIFF  tables differ
 - Checksums computed by Databricks SQL need a Databricks workspace (the open-source Unity Catalog
   server has no SQL endpoint) and still need storage access for the table's metadata. They are
   tested on open-source Spark 4.0, not on Databricks or Photon.
+- Checksums computed by Trino: Hive and Iceberg catalogs only (not Glue yet); no Kerberos or
+  OAuth 2.0 authentication to Trino yet (basic and JWT). Tested on Trino 478.
 - Hive and Glue partitions are listed in full from the catalog before pruning, which can take a while
   for tables with hundreds of thousands of partitions.
 
@@ -552,7 +624,8 @@ DIFF  tables differ
 
 - WebHDFS/HttpFS access for Hive files
 - S3 Tables, Lake Formation credential vending for Glue
-- Bucket checksums computed by Trino and Athena (HiveServer2 and Databricks SQL are done)
+- Bucket checksums computed by Athena, and by Trino for Glue catalogs (HiveServer2, Databricks SQL
+  and Trino are done)
 - Unity Catalog tables opened through the SQL warehouse only, without storage access
 - Airflow operator and a GitHub Action
 - HTML report

@@ -131,8 +131,11 @@ def _check_hive_read(name: str, props: dict[str, Any]) -> None:
     if read not in ("auto", "files", "hiveserver2"):
         raise ConfigError(f"catalog {name!r}: read must be 'auto', 'files' or 'hiveserver2', got {read!r}")
     checksums = str(props.get("checksums", "local")).lower()
-    if checksums not in ("local", "hiveserver2"):
-        raise ConfigError(f"catalog {name!r}: checksums must be 'local' or 'hiveserver2', got {checksums!r}")
+    if checksums not in ("local", "hiveserver2", "trino"):
+        raise ConfigError(
+            f"catalog {name!r}: checksums must be 'local', 'hiveserver2' or 'trino', got {checksums!r}"
+        )
+    _check_trino(name, props)
     hs2 = props.get("hiveserver2")
     if hs2 is None:
         if read == "hiveserver2":
@@ -149,6 +152,39 @@ def _check_hive_read(name: str, props: dict[str, Any]) -> None:
         )
     if not isinstance(hs2.get("session_config") or {}, dict):
         raise ConfigError(f"catalog {name!r}: hiveserver2.session_config must be a mapping")
+
+
+def _check_trino(name: str, props: dict[str, Any]) -> None:
+    """The ``trino`` block, required by ``checksums: trino`` (SPEC.md section 14)."""
+    trino = props.get("trino")
+    if trino is None:
+        if str(props.get("checksums", "local")).lower() == "trino":
+            raise ConfigError(f"catalog {name!r}: checksums: trino needs a trino block")
+        return
+    if not isinstance(trino, dict) or not trino.get("host") or not trino.get("catalog"):
+        raise ConfigError(
+            f"catalog {name!r}: trino needs at least host and catalog "
+            "(the Trino catalog serving these tables)"
+        )
+    scheme = str(trino.get("http_scheme", "http")).lower()
+    if scheme not in ("http", "https"):
+        raise ConfigError(f"catalog {name!r}: trino.http_scheme must be 'http' or 'https', got {scheme!r}")
+    if trino.get("password") and trino.get("token"):
+        raise ConfigError(f"catalog {name!r}: trino: use either password or token, not both")
+    if (trino.get("password") or trino.get("token")) and scheme != "https":
+        raise ConfigError(f"catalog {name!r}: trino: password and token need http_scheme: https")
+    port = trino.get("port", 1)
+    if isinstance(port, bool) or not isinstance(port, int) or port <= 0:
+        raise ConfigError(f"catalog {name!r}: trino.port must be a port number")
+    if not isinstance(trino.get("session_properties") or {}, dict):
+        raise ConfigError(f"catalog {name!r}: trino.session_properties must be a mapping")
+
+
+def _check_iceberg(name: str, props: dict[str, Any]) -> None:
+    checksums = str(props.get("checksums", "local")).lower()
+    if checksums not in ("local", "trino"):
+        raise ConfigError(f"catalog {name!r}: checksums must be 'local' or 'trino', got {checksums!r}")
+    _check_trino(name, props)
 
 
 def _check_unity(name: str, props: dict[str, Any]) -> None:
@@ -211,6 +247,8 @@ def parse_config(data: dict[str, Any] | None) -> Config:
             raise ConfigError(f"catalog {name!r}: Hive catalogs need uri: thrift://host:port")
         if fmt == "hive":
             _check_hive_read(name, props)
+        if fmt == "iceberg":
+            _check_iceberg(name, props)
         if fmt == "unity":
             _check_unity(name, props)
         if fmt == "glue":

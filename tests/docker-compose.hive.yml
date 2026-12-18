@@ -1,9 +1,10 @@
-# Hive Metastore and HiveServer2 for the integration tests (tests/test_hive_metastore.py and
-# tests/test_hiveserver2_integration.py):
+# Hive Metastore, HiveServer2, Trino and an Iceberg REST catalog for the integration tests
+# (tests/test_hive_metastore.py, tests/test_hiveserver2_integration.py, tests/test_trino_integration.py):
 #
-#   mkdir -p /tmp/lakediff-hms && chmod 777 /tmp/lakediff-hms
+#   mkdir -p /tmp/lakediff-hms/rest && chmod -R 777 /tmp/lakediff-hms
 #   docker compose -f tests/docker-compose.hive.yml up -d
-#   LAKEDIFF_HMS_URI=thrift://localhost:9083 LAKEDIFF_HS2_HOST=localhost uv run pytest
+#   LAKEDIFF_HMS_URI=thrift://localhost:9083 LAKEDIFF_HS2_HOST=localhost \
+#     LAKEDIFF_TRINO_URI=http://localhost:8085 LAKEDIFF_ICEBERG_REST_URI=http://localhost:8181 uv run pytest
 services:
   hms:
     image: apache/hive:4.0.1
@@ -29,5 +30,19 @@ services:
     volumes:
       - /tmp/lakediff-hms:/tmp/lakediff-hms
       - warehouse:/opt/hive/data/warehouse
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.0
+    environment:
+      CATALOG_WAREHOUSE: file:/tmp/lakediff-hms/rest/
+    ports: ["8181:8181"]
+    volumes:
+      - /tmp/lakediff-hms:/tmp/lakediff-hms
+  trino:
+    image: trinodb/trino:478
+    depends_on: [hms, iceberg-rest]
+    ports: ["8085:8080"]
+    volumes:
+      - /tmp/lakediff-hms:/tmp/lakediff-hms
+      - ./trino/catalog:/etc/trino/catalog:ro
 volumes:
   warehouse:

@@ -225,7 +225,7 @@ def test_hiveserver2_queries() -> None:
 @pytest.mark.parametrize(
     ("props", "message"),
     [
-        ({"checksums": "trino"}, "checksums must be 'local' or 'hiveserver2'"),
+        ({"checksums": "impala"}, "checksums must be 'local', 'hiveserver2' or 'trino'"),
         ({"checksums": "hiveserver2"}, "checksums: hiveserver2 needs a hiveserver2 block"),
     ],
 )

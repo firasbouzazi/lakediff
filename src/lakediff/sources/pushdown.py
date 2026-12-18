@@ -23,7 +23,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 
-from lakediff.checksum import hive_ident, hive_string
+from lakediff.checksum import hive_ident, hive_string, trino_string
 from lakediff.sources.pruning import parse_where, predicate_text, render_terms
 
 _OPS = {
@@ -377,3 +377,29 @@ def to_hiveql(
         return "(" + joiner.join(convert(t) for t in term.terms) + ")"
 
     return " AND ".join(f"({convert(t)})" for t in pushdown.terms)
+
+
+# --- To Trino SQL -----------------------------------------------------------------------------
+
+
+def _trino_literal(value: Any, t: pa.DataType) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return f"DOUBLE '{value!r}'"
+    if isinstance(value, Decimal):
+        return f"CAST(DECIMAL '{value}' AS decimal({t.precision},{t.scale}))"
+    if isinstance(value, dt.datetime):
+        if value.tzinfo is not None:  # a timestamp-with-time-zone column: the literal is UTC
+            return f"TIMESTAMP '{value.astimezone(dt.UTC).replace(tzinfo=None).isoformat(sep=' ')} UTC'"
+        return f"TIMESTAMP '{value.isoformat(sep=' ')}'"
+    if isinstance(value, dt.date):
+        return f"DATE '{value.isoformat()}'"
+    return trino_string(str(value))
+
+
+def to_trino_sql(pushdown: Pushdown, column: Callable[[str], str]) -> str:
+    """The pushed terms in Trino SQL; ``column`` renders a column as lakediff reads it."""
+    return to_hiveql(pushdown, column, literal=_trino_literal)

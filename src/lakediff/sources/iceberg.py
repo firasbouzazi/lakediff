@@ -11,6 +11,9 @@ from lakediff.errors import SourceError
 from lakediff.sources import OpenedTable, normalize_schema
 from lakediff.sources.pushdown import build_pushdown, to_iceberg
 
+# Catalog settings for lakediff itself, not passed to PyIceberg.
+_LAKEDIFF_KEYS = ("checksums", "trino")
+
 
 def _load_table(ref: TableRef):  # type: ignore[no-untyped-def]
     from pyiceberg.catalog import load_catalog
@@ -18,7 +21,7 @@ def _load_table(ref: TableRef):  # type: ignore[no-untyped-def]
 
     from lakediff.config import expand_env
 
-    props = {k: str(v) for k, v in expand_env(ref.catalog.properties).items()}
+    props = {k: str(v) for k, v in expand_env(ref.catalog.properties).items() if k not in _LAKEDIFF_KEYS}
     # The PyIceberg catalog name (it scopes tables in SQL catalogs); defaults to the alias.
     name = props.pop("name", ref.catalog.name)
     try:
@@ -31,7 +34,16 @@ def _load_table(ref: TableRef):  # type: ignore[no-untyped-def]
 
 
 def open_iceberg(ref: TableRef) -> OpenedTable:
-    return open_iceberg_table(ref, _load_table(ref))
+    opened = open_iceberg_table(ref, _load_table(ref))
+    props = ref.catalog.properties
+    trino = str(props.get("checksums", "local")).lower() == "trino" and props.get("trino")
+    if trino and opened.version != "snapshot=none":  # an empty table is read locally
+        from lakediff.sources.trino import TrinoChecksums, TrinoClient
+
+        namespace, _, name = ref.identifier.rpartition(".")
+        snapshot = int(opened.version.removeprefix("snapshot="))
+        opened.remote = TrinoChecksums(TrinoClient(props["trino"]), namespace, name, opened.schema, snapshot)
+    return opened
 
 
 def open_iceberg_table(ref: TableRef, table) -> OpenedTable:  # type: ignore[no-untyped-def]

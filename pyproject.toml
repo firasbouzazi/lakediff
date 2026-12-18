@@ -29,6 +29,9 @@ hive-kerberos = ["pyiceberg[hive-kerberos]>=0.9"]
 glue = [
     "boto3>=1.34",
 ]
+trino = [
+    "trino>=0.330",
+]
 
 [project.scripts]
 lakediff = "lakediff.cli:main"
@@ -43,6 +46,7 @@ dev = [
     "pyiceberg[sql-sqlite]>=0.9",
     "moto[glue,s3]>=5",
     "boto3>=1.34",
+    "trino>=0.330",
 ]
 
 [build-system]

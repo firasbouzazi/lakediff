@@ -457,6 +457,69 @@ open-source Spark 4.0 with Delta behind a fake Statement Execution API that foll
 documented request and response shapes. Photon (Databricks' native engine) is assumed to
 print values as Spark does; where it does not, buckets only look different (section 12).
 
-## 14. Non-goals for v0.1
+## 14. Checksums computed by Trino (v0.4)
+
+A `hive` or `iceberg` catalog with `checksums: trino` and a `trino` block has a Trino (or
+Starburst) cluster compute the bucket checksums of its tables (section 12, same definition)
+and fetch the rows of mismatched buckets. The `trino` block names the Trino catalog that serves
+the same metastore or Iceberg catalog (`catalog: hive`); tables map by name,
+`<trino catalog>.<database or namespace>.<table>`. Default: `checksums: local`. Needs the
+optional `trino` client (`pip install 'lakediff[trino]'`).
+
+```yaml
+  cdh:
+    format: hive
+    uri: thrift://metastore:9083
+    checksums: trino
+    trino:
+      host: trino.example.com
+      port: 443
+      http_scheme: https          # default http
+      catalog: hive               # the Trino catalog for this metastore
+      user: lakediff
+      password: ${TRINO_PASSWORD} # basic auth (https only), or token: ${TRINO_TOKEN} (JWT)
+      verify: true                # TLS verification, or a CA bundle path
+      session_properties: {}      # passed as they are
+```
+
+- Before the first query, lakediff reads the table's column types from Trino
+  (`information_schema.columns`); a missing table or column is an error naming the Trino table.
+  Canonical text is built from the Trino types.
+- Iceberg: the query reads exactly the snapshot lakediff resolved
+  (`FOR VERSION AS OF <snapshot id>`), so pins hold. An empty table (no snapshot) is read
+  locally. Hive tables are not versioned.
+- Hive: Trino's Hive connector reads timestamps at millisecond precision by default; lakediff
+  sets the session property `<catalog>.timestamp_precision = 'NANOSECONDS'` (a value in
+  `session_properties` wins). A timestamp column Trino reads with fewer fraction digits than
+  lakediff falls back to a local read. `char(n)` is right-trimmed, as lakediff reads it; the
+  default partition is NULL in Trino already.
+- The checked values are those Trino reads: where a Hive connector setting changes values
+  (e.g. time zone adjustments of legacy Parquet or ORC timestamps), the comparison follows
+  Trino, as it follows Hive with HiveServer2.
+- Trino functions: `md5(to_utf8(..))`, `to_hex`, `from_base(.., 16)`, `length(to_utf8(..))`,
+  `cast(.. as varchar)` for integers, decimals (padded to the scale) and dates;
+  `format('%s', x)` for doubles (Java's `Double.toString`; `cast(double as varchar)` always
+  uses scientific notation, and `format` prints NULL as `null`, so NULL is tested first);
+  booleans with `CASE` (`if(NULL, ...)` is false); timestamps as
+  `cast(cast(x as timestamp(9)) as varchar)`, timestamps with time zone through
+  `at_timezone(x, 'UTC')` first, so the session time zone does not matter; naive timestamps
+  with a `timezone` rule through `with_timezone(x, zone)`; `trim(BOTH ' ' FROM x)` for
+  `trim_strings` (spaces only, as DuckDB and Hive); `round(x * 10^d) + 0e0` for
+  `float_tolerance`; `to_base64` for binary. Checked against Trino 478.
+- Fetched rows: timestamps are fetched as text and parsed (truncated to lakediff's unit), so the
+  Python client's conversions do not apply; other values are cast to the table's schema.
+- `where` is translated as for Hive (column-vs-literal terms only, completely), with Trino
+  literals (`DOUBLE '..'`, `DECIMAL '..'`, `TIMESTAMP '.. UTC'` for timestamp-with-time-zone
+  columns).
+- Fallback to a local read, with a note: as in section 12, plus types without canonical text in
+  Trino (`time`, `uuid`, `json`, nested types) and timestamps read with too few fraction digits.
+- Not supported yet: Glue catalogs (Athena, next, uses the same SQL), Kerberos and OAuth 2.0
+  browser authentication.
+
+Tests (CI `hive` job): a Trino 478 container on the Hive metastore and an Iceberg REST catalog;
+every type and rule with zero false mismatches, planted differences, pinned snapshots, `where`,
+partitions including the default partition, and Hive (HiveServer2) against Iceberg (Trino).
+
+## 15. Non-goals for v0.1
 
 Distributed execution, sampling, schema migration suggestions, writing results back to a table.

@@ -304,3 +304,131 @@ def fetch_query(columns: Sequence[str], bucket: str, source: str, buckets: Seque
     if buckets is not None:
         sql += f" WHERE {_B} IN ({', '.join(str(int(b)) for b in buckets)})"
     return sql
+
+
+# --- Trino --------------------------------------------------------------------------------
+# Column types come from Trino itself (information_schema.columns), e.g. ``decimal(12,2)``,
+# ``timestamp(6) with time zone``, ``char(4)``.
+
+_TRINO_INTEGERS = ("tinyint", "smallint", "integer", "bigint")
+_TRINO_TIMESTAMP = re.compile(r"timestamp(?:\((\d+)\))?( with time zone)?")
+
+
+def trino_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def trino_string(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def trino_timestamp_digits(trino_type: str) -> int | None:
+    """Fraction digits of a Trino timestamp type, None for other types."""
+    m = _TRINO_TIMESTAMP.fullmatch(trino_type.strip().lower())
+    return None if m is None else int(m.group(1) or 3)
+
+
+def trino_column(name: str, trino_type: str) -> str:
+    """The column as lakediff reads it: char without its padding."""
+    x = trino_ident(name)
+    return f"rtrim(cast({x} as varchar))" if trino_type.strip().lower().startswith("char") else x
+
+
+def _trino_ts9(x: str, trino_type: str, rules: Rules) -> str:
+    """A timestamp(9) in UTC wall time, whatever the session time zone."""
+    m = _TRINO_TIMESTAMP.fullmatch(trino_type)
+    if m and m.group(2):
+        return f"cast(at_timezone({x}, 'UTC') as timestamp(9))"
+    if m and rules.timezone.upper() != "UTC":
+        return f"cast(at_timezone(with_timezone({x}, {trino_string(rules.timezone)}), 'UTC') as timestamp(9))"
+    return f"cast({x} as timestamp(9))"
+
+
+def trino_text(name: str, trino_type: str, duck_type: str, rules: Rules) -> str:
+    """Canonical text, in Trino SQL, of column ``name`` normalized and cast to ``duck_type``."""
+    tt = trino_type.strip().lower()
+    t = duck_type.upper()
+    is_string = tt.startswith(("varchar", "char"))
+    is_integer = tt in _TRINO_INTEGERS
+    is_numeric = is_integer or tt.startswith("decimal")
+    is_timestamp = _TRINO_TIMESTAMP.fullmatch(tt) is not None
+    if not (
+        is_string or is_numeric or is_timestamp or tt in ("boolean", "real", "double", "date", "varbinary")
+    ):
+        raise Unsupported(f"column {name} of type {trino_type}")
+    x = trino_column(name, tt)
+    if is_string:
+        if rules.trim_strings:
+            x = f"trim(BOTH ' ' FROM {x})"
+        if rules.null_equals_empty_string:
+            x = f"nullif({x}, '')"
+
+    if t == "BOOLEAN" and tt == "boolean":
+        return f"CASE WHEN {x} THEN 'true' WHEN NOT {x} THEN 'false' END"  # if(NULL, ..) is false
+    if t in _INTEGER_TYPES and is_integer:
+        return f"cast({x} as varchar)"
+    m = re.fullmatch(r"DECIMAL\((\d+),\s*(\d+)\)", t)
+    if m and is_numeric:
+        return f"cast(cast({x} as decimal({m.group(1)},{m.group(2)})) as varchar)"
+    if t in ("FLOAT", "DOUBLE", "REAL") and (is_numeric or tt in ("real", "double")):
+        x = f"cast({x} as double)"
+        if rules.float_tolerance is not None:
+            d = tolerance_decimals(rules.float_tolerance)
+            x = f"(round({x} * DOUBLE '1e{d}') + 0e0)"  # + 0e0 turns -0.0 into 0.0
+        # Java's Double.toString; cast(double as varchar) is always scientific
+        return f"CASE WHEN {x} IS NOT NULL THEN format('%s', {x}) END"
+    if t == "VARCHAR" and (is_string or is_integer or tt == "boolean"):
+        return x if is_string else f"cast({x} as varchar)"
+    if t == "DATE" and tt == "date":
+        return f"cast({x} as varchar)"
+    if t.startswith("TIMESTAMP") and (is_timestamp or tt == "date"):
+        full = f"cast({_trino_ts9(x, tt, rules)} as varchar)"
+        if rules.timestamp_precision:
+            keep = _TIMESTAMP_KEEP[rules.timestamp_precision]
+            full = f"rpad(substr({full}, 1, {keep}), {_TIMESTAMP_LEN}, '0')"
+        return full
+    if t == "BLOB" and tt == "varbinary":
+        return f"to_base64({x})"
+    raise Unsupported(f"column {name}: {trino_type} compared as {duck_type}")
+
+
+def trino_encode(texts: Sequence[str]) -> str:
+    parts = [
+        f"(CASE WHEN {t} IS NULL THEN 'N' ELSE cast(length(to_utf8({t})) as varchar) || ':' || {t} END)"
+        for t in texts
+    ]
+    return " || ".join(parts)
+
+
+def trino_md5(text: str) -> str:
+    return f"to_hex(md5(to_utf8({text})))"
+
+
+def trino_hash_part(h: str, part: int) -> str:
+    return f"from_base(substr({h}, {1 + 8 * part}, 8), 16)"
+
+
+def trino_bucket(key_text: str, buckets: int) -> str:
+    return f"({trino_hash_part(trino_md5(key_text), 0)} % {buckets})"
+
+
+_TB, _TH = '"__lakediff_b"', '"__lakediff_h"'
+
+
+def trino_checksum_query(bucket: str, row_hash: str, source: str) -> str:
+    return (
+        f"SELECT {_TB}, count(*), sum({trino_hash_part(_TH, 0)}), sum({trino_hash_part(_TH, 1)}) "
+        f"FROM (SELECT {bucket} AS {_TB}, {row_hash} AS {_TH} FROM {source}) x GROUP BY {_TB}"
+    )
+
+
+def trino_fetch_query(
+    columns: Sequence[tuple[str, str]], bucket: str, source: str, buckets: Sequence[int] | None
+) -> str:
+    """``columns`` as (name, expression); every row in ``buckets`` (all rows if None)."""
+    inner = ", ".join(f"{expr} AS {trino_ident(n)}" for n, expr in columns)
+    outer = ", ".join(trino_ident(n) for n, _ in columns)
+    sql = f"SELECT {outer}, {_TB} FROM (SELECT {inner}, {bucket} AS {_TB} FROM {source}) x"
+    if buckets is not None:
+        sql += f" WHERE {_TB} IN ({', '.join(str(int(b)) for b in buckets)})"
+    return sql
