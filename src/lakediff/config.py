@@ -130,10 +130,15 @@ def _check_hive_read(name: str, props: dict[str, Any]) -> None:
     read = str(props.get("read", "auto")).lower()
     if read not in ("auto", "files", "hiveserver2"):
         raise ConfigError(f"catalog {name!r}: read must be 'auto', 'files' or 'hiveserver2', got {read!r}")
+    checksums = str(props.get("checksums", "local")).lower()
+    if checksums not in ("local", "hiveserver2"):
+        raise ConfigError(f"catalog {name!r}: checksums must be 'local' or 'hiveserver2', got {checksums!r}")
     hs2 = props.get("hiveserver2")
     if hs2 is None:
         if read == "hiveserver2":
             raise ConfigError(f"catalog {name!r}: read: hiveserver2 needs a hiveserver2 block")
+        if checksums == "hiveserver2":
+            raise ConfigError(f"catalog {name!r}: checksums: hiveserver2 needs a hiveserver2 block")
         return
     if not isinstance(hs2, dict) or not hs2.get("host"):
         raise ConfigError(f"catalog {name!r}: hiveserver2 needs at least a host")

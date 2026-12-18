@@ -477,7 +477,9 @@ def open_hive(
                 f"{ref.raw}: {blocker}; configure hiveserver2 on catalog {ref.catalog.name!r} "
                 "to read it through HiveServer2"
             )
-        return _open_through_hiveserver2(ref, table, hs2, metastore)
+        opened = _open_through_hiveserver2(ref, table, hs2, metastore)
+        opened.remote = _remote_checksums(props, table, schema_of(table))
+        return opened
 
     data_columns = [(n.lower(), t) for n, t in table.columns]
     partition_columns = [(n.lower(), t) for n, t in table.partition_keys]
@@ -538,8 +540,26 @@ def open_hive(
         schema=normalize_schema(schema),
         metadata_row_count=None,  # Hive statistics can be stale: always count
         _read=read,
+        remote=None if files_only is not None else _remote_checksums(props, table, schema),
     )
     return opened
+
+
+def _remote_checksums(props: dict[str, Any], table: HiveTable, schema: pa.Schema) -> Any:
+    """HiveServer2 checksums when the catalog asks for them (SPEC.md section 12)."""
+    hs2 = props.get("hiveserver2")
+    if str(props.get("checksums", "local")).lower() != "hiveserver2" or not hs2:
+        return None
+    from lakediff.sources.hivechecksums import HiveServer2Checksums
+
+    return HiveServer2Checksums(
+        hs2,
+        table.database,
+        table.name,
+        {n.lower(): t for n, t in table.columns + table.partition_keys},
+        {n.lower() for n, _ in table.partition_keys},
+        normalize_schema(schema),
+    )
 
 
 def _pruned_note(read: int, total: int) -> str:
@@ -548,6 +568,12 @@ def _pruned_note(read: int, total: int) -> str:
 
 # Above this many matching partitions, HiveServer2 reads the whole table instead of a long filter.
 MAX_PUSHED_PARTITIONS = 1000
+
+
+def schema_of(table: HiveTable) -> pa.Schema:
+    return pa.schema(
+        [pa.field(n.lower(), parse_hive_type(t)) for n, t in table.columns + table.partition_keys]
+    )
 
 
 def _open_through_hiveserver2(

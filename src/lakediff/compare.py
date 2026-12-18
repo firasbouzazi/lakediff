@@ -9,6 +9,14 @@ from pathlib import Path
 import duckdb
 import pyarrow as pa
 
+from lakediff.checksum import (
+    DUCKDB_MACROS,
+    Unsupported,
+    duckdb_bucket,
+    duckdb_encode,
+    duckdb_hash_part,
+    duckdb_text,
+)
 from lakediff.config import CheckSpec, Config, load_config, parse_table_ref
 from lakediff.errors import ConfigError, LakediffError, SourceError
 from lakediff.normalize import (
@@ -30,7 +38,9 @@ from lakediff.report import (
     DiffResult,
     SchemaResult,
 )
-from lakediff.sources import OpenedTable, open_table
+from lakediff.sources import ChecksumRequest, OpenedTable, RemoteChecksums, open_table
+
+BUCKET_COLUMN = "__bucket"  # the bucket a remote engine gives each fetched row (see sources.hivechecksums)
 
 
 def q(name: str) -> str:
@@ -149,7 +159,7 @@ class Engine:
         select = ", ".join(q(c) for c in columns)
         predicate = f" WHERE {where}" if where else ""
         try:
-            self.run(f"CREATE TABLE {side} AS SELECT {select} FROM {src}{predicate}")
+            self.run(f"CREATE OR REPLACE TABLE {side} AS SELECT {select} FROM {src}{predicate}")
         except duckdb.Error as e:
             if failures:
                 if isinstance(failures[0], LakediffError):
@@ -173,47 +183,129 @@ class Engine:
     def _types(self, relation: str) -> list[str]:
         return [row[1] for row in self.sql(f"DESCRIBE {relation}")]
 
+    def load_empty(self, side: str, table: OpenedTable, columns: Sequence[str]) -> None:
+        """An empty table with the compared columns' types, for a side hashed remotely."""
+        schema = pa.schema([table.schema.field(c) for c in columns])
+        self.con.register(f"{side}_src", schema.empty_table())
+        self.run(f"CREATE OR REPLACE TABLE {side} AS SELECT * FROM {side}_src")
+        self.con.unregister(f"{side}_src")
+
+    def load_fetched(self, side: str, reader: pa.RecordBatchReader, columns: Sequence[str]) -> int:
+        """Rows fetched from a remote side, with the bucket the remote engine gave each row."""
+        self.con.register(f"{side}_src", reader)
+        select = ", ".join(q(c) for c in columns)
+        try:
+            self.run(
+                f"CREATE OR REPLACE TABLE {side} AS SELECT {select}, {q(BUCKET_COLUMN)} AS __rb "
+                f"FROM {side}_src"
+            )
+        finally:
+            self.con.unregister(f"{side}_src")
+        return self.count(side)
+
     def prepare(
-        self, cols: Sequence[ColumnComparison], key: Sequence[str], buckets: int, rules: Rules
+        self,
+        cols: Sequence[ColumnComparison],
+        key: Sequence[str],
+        buckets: int,
+        rules: Rules,
+        *,
+        portable: bool = False,
     ) -> None:
         """Normalize both sides, cast to common types, and add bucket and row hash columns."""
-        l_types, r_types = self._types("l"), self._types("r")
-        for side, types, names in (
-            ("l", l_types, [c.name for c in cols]),
-            ("r", r_types, [c.right_name for c in cols]),
-        ):
-            exprs = [
-                f"{normalize_expr(q(n), t, rules)} AS c{i}"
-                for i, (n, t) in enumerate(zip(names, types, strict=True))
-            ]
-            self.run(f"CREATE VIEW {side}n AS SELECT {', '.join(exprs)} FROM {side}")
+        self.common_types(cols, key, rules)
+        self.buckets, self.portable = buckets, portable
+        if portable:
+            for macro in DUCKDB_MACROS:
+                self.run(macro)
+        for side in ("l", "r"):
+            self.build_values(side)
+
+    def common_types(self, cols: Sequence[ColumnComparison], key: Sequence[str], rules: Rules) -> list[str]:
+        """The type both sides of each column are cast to (needs tables ``l`` and ``r``)."""
+        self.names = {"l": [c.name for c in cols], "r": [c.right_name for c in cols]}
+        self.source_types = {"l": self._types("l"), "r": self._types("r")}
+        self.cols, self.rules = list(cols), rules
+        self.key_idx = [next(i for i, c in enumerate(cols) if c.name == k) for k in key]
+        for side in ("l", "r"):
+            self._normalized_view(side, extra="")
         unified = self._types("(SELECT * FROM ln UNION ALL SELECT * FROM rn)")
         self.types = [
             "VARCHAR" if c.status == INCOMPATIBLE else t for c, t in zip(cols, unified, strict=True)
         ]
-        key_idx = [next(i for i, c in enumerate(cols) if c.name == k) for k in key]
-        self.cols, self.key_idx, self.rules = list(cols), key_idx, rules
+        return self.types
+
+    def _normalized_view(self, side: str, extra: str) -> None:
+        exprs = [
+            f"{normalize_expr(q(n), t, self.rules)} AS c{i}"
+            for i, (n, t) in enumerate(zip(self.names[side], self.source_types[side], strict=True))
+        ]
+        self.run(f"CREATE OR REPLACE VIEW {side}n AS SELECT {', '.join(exprs)}{extra} FROM {side}")
+
+    def build_values(self, side: str, *, remote_bucket: bool = False) -> None:
+        """Table ``{side}v``: normalized values, ``__bucket`` and the row hash ``__h``."""
+        self._normalized_view(side, extra=", __rb" if remote_bucket else "")
+        n = len(self.types)
         cast = ", ".join(f"CAST(c{i} AS {t}) AS c{i}" for i, t in enumerate(self.types))
-        key_hash = f"hash({', '.join(f'c{i}' for i in key_idx)})"
-        row_hash = "hash(" + ", ".join(hash_expr(f"c{i}", t, rules) for i, t in enumerate(self.types)) + ")"
-        for side in ("l", "r"):
-            self.run(f"CREATE TABLE {side}c AS SELECT {cast} FROM {side}n")
-            self.run(
-                f"CREATE TABLE {side}v AS "
-                f"SELECT *, {key_hash} % {buckets} AS __bucket, {row_hash} AS __h FROM {side}c"
+        cs = ", ".join(f"c{i}" for i in range(n))
+        rb = ", __rb" if remote_bucket else ""
+        if self.portable:
+            texts = ", ".join(
+                f"{duckdb_text(f'c{i}', t, self.rules)} AS t{i}" for i, t in enumerate(self.types)
             )
-            self.run(f"DROP TABLE {side}c")
+            key_text = duckdb_encode([f"t{i}" for i in self.key_idx])
+            bucket = "__rb" if remote_bucket else duckdb_bucket(key_text, self.buckets)
+            row_hash = f"md5({duckdb_encode([f't{i}' for i in range(n)])})"
+            self.run(
+                f"CREATE OR REPLACE TABLE {side}v AS SELECT {cs}, {bucket} AS __bucket, {row_hash} AS __h "
+                f"FROM (SELECT *, {texts} FROM (SELECT {cast}{rb} FROM {side}n))"
+            )
+            return
+        key_hash = f"hash({', '.join(f'c{i}' for i in self.key_idx)})"
+        row_hash = (
+            "hash(" + ", ".join(hash_expr(f"c{i}", t, self.rules) for i, t in enumerate(self.types)) + ")"
+        )
+        self.run(
+            f"CREATE OR REPLACE TABLE {side}v AS "
+            f"SELECT *, {key_hash} % {self.buckets} AS __bucket, {row_hash} AS __h "
+            f"FROM (SELECT {cast} FROM {side}n)"
+        )
+
+    def aggregate(self, side: str) -> None:
+        """Per bucket: rows and the sums of the row hashes, from ``{side}v``."""
+        if self.portable:
+            s1, s2 = f"sum({duckdb_hash_part('__h', 0)})", f"sum({duckdb_hash_part('__h', 1)})"
+        else:
+            s1, s2 = "sum(__h::HUGEINT)", "0"
+        self.run(
+            f"CREATE OR REPLACE TABLE {side}agg AS "
+            f"SELECT __bucket AS b, count(*) AS n, {s1} AS s1, {s2} AS s2 FROM {side}v GROUP BY 1"
+        )
+
+    def set_aggregate(self, side: str, rows: Sequence[tuple[int, int, int, int]]) -> None:
+        """Bucket totals computed by a remote engine."""
+        data = pa.table(
+            {k: pa.array([r[i] for r in rows], pa.int64()) for i, k in enumerate(("b", "n", "s1", "s2"))}
+        )
+        self.con.register(f"{side}_agg_src", data)
+        self.run(f"CREATE OR REPLACE TABLE {side}agg AS SELECT * FROM {side}_agg_src")
+        self.con.unregister(f"{side}_agg_src")
+
+    def aggregate_rows(self, side: str) -> int:
+        return self.scalar(f"SELECT sum(n) FROM {side}agg")
 
     def compare_buckets(self) -> int:
-        """Per bucket: row count and sum of row hashes. Returns the number of mismatched buckets."""
-        agg = "SELECT __bucket AS b, count(*) AS n, sum(__h::HUGEINT) AS s FROM {} GROUP BY 1"
+        """Buckets whose row count or hash sums differ. Returns how many."""
         self.run(
-            f"""CREATE TABLE mm AS
+            """CREATE OR REPLACE TABLE mm AS
             SELECT coalesce(a.b, z.b) AS bucket
-            FROM ({agg.format("lv")}) a FULL JOIN ({agg.format("rv")}) z ON a.b = z.b
-            WHERE a.n IS DISTINCT FROM z.n OR a.s IS DISTINCT FROM z.s"""
+            FROM lagg a FULL JOIN ragg z ON a.b = z.b
+            WHERE a.n IS DISTINCT FROM z.n OR a.s1 IS DISTINCT FROM z.s1 OR a.s2 IS DISTINCT FROM z.s2"""
         )
         return self.count("mm")
+
+    def mismatched_buckets(self) -> list[int]:
+        return sorted(int(r[0]) for r in self.sql("SELECT bucket FROM mm"))
 
     def diff_rows(self) -> None:
         """Row-level diff restricted to mismatched buckets."""
@@ -374,6 +466,10 @@ class Engine:
         return self.arrow(query)
 
 
+def _plural(n: int, word: str) -> str:
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
 def _sql_str(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
@@ -421,14 +517,46 @@ def diff(
         result.counts = CountResult(lt.metadata_row_count, rt.metadata_row_count, "metadata")
 
     engine = Engine()
-    engine.load("l", lt, [c.name for c in schema.columns], where)
-    engine.load("r", rt, [c.right_name for c in schema.columns], where)
-    result.notes = [f"left: {n}" for n in lt.scan_notes] + [f"right: {n}" for n in rt.scan_notes]
-    if result.counts is None:
-        result.counts = CountResult(engine.count("l"), engine.count("r"), "scan")
+    sides = {"l": (lt, [c.name for c in schema.columns]), "r": (rt, [c.right_name for c in schema.columns])}
+    notes: dict[str, list[str]] = {"l": [], "r": []}
+    remote: dict[str, RemoteChecksums] = {s: t.remote for s, (t, _) in sides.items() if t.remote is not None}
+    if remote:
+        for side, (t, names) in sides.items():
+            engine.load_empty(side, t, names)
+        types = engine.common_types(schema.columns, result.key, rules)
+        for side, engine_of_side in list(remote.items()):
+            request = ChecksumRequest(sides[side][1], types, engine.key_idx, buckets, rules, where)
+            try:
+                engine_of_side.prepare(request)
+            except Unsupported as e:
+                notes[side].append(f"checksums computed locally: {e}")
+                del remote[side]
+    for side, (t, names) in sides.items():
+        if side not in remote:
+            engine.load(side, t, names, where)
+            notes[side][:0] = t.scan_notes
 
-    engine.prepare(schema.columns, result.key, buckets, rules)
+    engine.prepare(schema.columns, result.key, buckets, rules, portable=bool(remote))
+    for side in sides:
+        if side in remote:
+            engine.set_aggregate(side, remote[side].checksums())
+            notes[side].append(f"checksums computed by {remote[side].engine}")
+        else:
+            engine.aggregate(side)
+    if result.counts is None:
+        result.counts = CountResult(engine.aggregate_rows("l"), engine.aggregate_rows("r"), "scan")
     result.buckets = BucketResult(total=buckets, mismatched=engine.compare_buckets())
+
+    if result.buckets.mismatched:
+        mismatched = engine.mismatched_buckets()
+        for side, engine_of_side in remote.items():
+            fetched = engine.load_fetched(side, engine_of_side.fetch(mismatched), sides[side][1])
+            engine.build_values(side, remote_bucket=True)
+            notes[side].append(
+                f"fetched {_plural(fetched, 'row')} ({_plural(len(mismatched), 'bucket')}) "
+                f"from {engine_of_side.engine}"
+            )
+    result.notes = [f"left: {n}" for n in notes["l"]] + [f"right: {n}" for n in notes["r"]]
     if result.buckets.mismatched == 0:
         return result
 

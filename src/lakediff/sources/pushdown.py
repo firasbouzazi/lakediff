@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -22,6 +23,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 
+from lakediff.checksum import hive_string
 from lakediff.sources.pruning import parse_where, predicate_text, render_terms
 
 _OPS = {
@@ -77,6 +79,7 @@ class Pushdown:
     terms: list[Term]
     sql: str  # the pushed terms as DuckDB SQL, for the report
     schema: pa.Schema
+    complete: bool = False  # every top-level term of where was translated
 
 
 # --- From the DuckDB parse tree -------------------------------------------------------------
@@ -224,7 +227,8 @@ def build_pushdown(where: str | None, schema: pa.Schema) -> Pushdown | None:
                 continue
         if not terms:
             return None
-        return Pushdown(terms, predicate_text(render_terms(con, parsed, nodes)), schema)
+        sql = predicate_text(render_terms(con, parsed, nodes))
+        return Pushdown(terms, sql, schema, complete=len(terms) == len(conjuncts))
     finally:
         con.close()
 
@@ -312,6 +316,46 @@ def to_datafusion(pushdown: Pushdown) -> str:
             return f"{_df_ident(term.column)} {'NOT IN' if term.negated else 'IN'} ({values})"
         if isinstance(term, IsNull):
             return f"{_df_ident(term.column)} IS {'NOT NULL' if term.negated else 'NULL'}"
+        joiner = " OR " if isinstance(term, Or) else " AND "
+        return "(" + joiner.join(convert(t) for t in term.terms) + ")"
+
+    return " AND ".join(f"({convert(t)})" for t in pushdown.terms)
+
+
+# --- To HiveQL --------------------------------------------------------------------------------
+
+
+def _hive_literal(value: Any, t: pa.DataType) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return f"cast('{value!r}' as double)"
+    if isinstance(value, Decimal):
+        return f"cast('{value}' as decimal({t.precision},{t.scale}))"
+    if isinstance(value, dt.datetime):
+        return f"timestamp '{value.replace(tzinfo=None).isoformat(sep=' ')}'"
+    if isinstance(value, dt.date):
+        return f"date '{value.isoformat()}'"
+    return hive_string(str(value))
+
+
+def to_hiveql(pushdown: Pushdown, column: Callable[[str], str]) -> str:
+    """The pushed terms in HiveQL; ``column`` renders a column as lakediff reads it."""
+    schema = pushdown.schema
+
+    def convert(term: Term) -> str:
+        if isinstance(term, Cmp):
+            t = schema.field(term.column).type
+            op = "<>" if term.op == "!=" else term.op
+            return f"{column(term.column)} {op} {_hive_literal(term.value, t)}"
+        if isinstance(term, In):
+            t = schema.field(term.column).type
+            values = ", ".join(_hive_literal(v, t) for v in term.values)
+            return f"{column(term.column)} {'NOT IN' if term.negated else 'IN'} ({values})"
+        if isinstance(term, IsNull):
+            return f"{column(term.column)} IS {'NOT NULL' if term.negated else 'NULL'}"
         joiner = " OR " if isinstance(term, Or) else " AND "
         return "(" + joiner.join(convert(t) for t in term.terms) + ")"
 

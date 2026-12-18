@@ -51,8 +51,8 @@ Each side is read with the format's own reader so that deletes are applied corre
   with deletion vectors.
 
 The Arrow streams are registered in an in-process DuckDB connection. Data is read in place
-(no export, no staging copy) but it does travel to the machine running lakediff; pushdown
-of the hashing step to remote engines is on the roadmap.
+(no export, no staging copy) but it does travel to the machine running lakediff, except for
+Hive tables whose checksums HiveServer2 computes (section 12).
 
 `where:` (optional SQL predicate) is applied in DuckDB to both sides. Sources may use it to skip
 data that cannot match; the predicate is still applied to every row read, so skipping never
@@ -347,6 +347,82 @@ Tests: Glue is mocked in-process with moto; table data lives on local disk (`fil
 Iceberg tables are created with PyIceberg's Glue catalog against the mock, so the real
 `GetTable` / `GetPartitions` / Iceberg metadata paths run. No test runs against AWS itself.
 
-## 12. Non-goals for v0.1
+## 12. Checksums computed by HiveServer2 (v0.4)
+
+Without this, every row of both tables travels to the machine running lakediff. A Hive catalog
+with `checksums: hiveserver2` (and a `hiveserver2` block) has HiveServer2 compute the bucket
+checksums of its tables instead; only the 1,024 bucket totals come back, then the rows of the
+buckets that differ. The other side is read and hashed locally as before. Default:
+`checksums: local` (a checksum query is a cluster job: opt in per catalog).
+
+### Portable checksum
+
+The local checksum (DuckDB `hash()`) cannot be computed by Hive, so when either side computes
+its checksums remotely, both sides use the portable checksum, defined on text:
+
+- Each compared column, after normalization (section 5) and the cast to the common type, is
+  turned into canonical text by type:
+  - integers: decimal digits (`-12`); decimals: digits with the common type's scale (`1.50`);
+  - booleans: `true` / `false`;
+  - float and double: Java's `Double.toString` of the value as a double (`0.1`, `1234567.0`,
+    `1.0E7`, `1.0E-5`, `NaN`, `Infinity`); DuckDB emulates it from its shortest round-trip
+    digits;
+  - strings: the string (after the `trim_strings` / `null_equals_empty_string` rules);
+  - dates: `yyyy-MM-dd`; timestamps: `yyyy-MM-dd HH:mm:ss.fffffffff` (9 fraction digits,
+    zero padded; the `timestamp_precision` rule zeroes the dropped digits);
+  - binary: base64; columns compared as strings (incompatible types): the engine's own cast.
+- A column is encoded as `N` if NULL, else `<byte length>:<text>`; a row's text is the
+  concatenation of its columns (unambiguous). The key's text is the same over the key columns.
+- `bucket = int(md5(key text)[0:8], 16) mod buckets`; `h = md5(row text)`;
+  per bucket: `count(*)`, `sum(int(h[0:8], 16))`, `sum(int(h[8:16], 16))`.
+
+Hive: `md5`, `conv`, `octet_length`, `pmod`, `cast(... as string)` (checked against Hive 4).
+Sums cannot overflow below 2^31 rows per bucket.
+
+Soundness. Each engine's canonical text is injective on the values lakediff compares (it
+parses back to the value), so equal bucket totals mean equal rows, up to md5 collisions. The
+two engines may still print an *equal* value differently (Hive keeps timestamp nanoseconds,
+older JDKs print some doubles with extra digits, Hive and DuckDB round halves of `round()`
+differently): that only makes a bucket look different, and its rows are then fetched and
+compared locally, so the result is never wrong, only slower.
+
+### Flow
+
+1. Remote side: one HiveQL query
+   `SELECT b, count(*), sum(..), sum(..) FROM (SELECT <bucket> b, md5(<row text>) h FROM db.t
+   WHERE <where>) x GROUP BY b`, with the catalog's `session_config`.
+2. Local side: read and hashed in DuckDB with the same definition.
+3. Buckets whose count or sums differ are mismatched. Rows of the remote side in those buckets
+   are fetched (`... WHERE b IN (...)`; the whole table when more than 512 buckets differ)
+   with the bucket HiveServer2 computed for each row, and the row-level diff runs locally as
+   before. Using the remote bucket matters when the engines print a key differently: the row
+   then sits in a mismatched bucket on both sides and is still matched by key.
+4. Row counts come from the bucket totals.
+5. The report notes `checksums computed by HiveServer2` and `fetched N rows (M buckets) from
+   HiveServer2`.
+
+### Where
+
+`where` must be translated to HiveQL completely and exactly, since rows are aggregated
+remotely: every top-level term must be a column-vs-literal term as in section 3. String
+partition columns read `__HIVE_DEFAULT_PARTITION__` as NULL, as lakediff does: the
+translation accounts for it.
+
+### Fallback
+
+The table is read and hashed locally, with a note giving the reason, when: `where` is not fully
+translatable; a compared column is complex (array, map, struct), `timestamp with local time
+zone`, interval or another type without canonical text. `checksums: hiveserver2` on a Glue
+catalog, or without a `hiveserver2` block, is a configuration error.
+
+### Tests
+
+Against the Hive 4 container (CI `hive` job): every supported type, equal data on both sides
+must give zero mismatched buckets (no false differences); planted differences are found with
+only their buckets fetched; `where`, partitions (including the default partition) and every
+normalization rule. The DuckDB emulation of `Double.toString` is checked against a reference
+implementation on random doubles.
+
+## 13. Non-goals for v0.1
 
 Distributed execution, sampling, schema migration suggestions, writing results back to a table.

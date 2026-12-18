@@ -37,7 +37,7 @@ jobs:
           docker compose -f tests/docker-compose.hive.yml up -d
       - uses: astral-sh/setup-uv@v6
       - run: uv sync
-      - run: uv run pytest tests/test_hive_metastore.py tests/test_hiveserver2_integration.py -v
+      - run: uv run pytest tests/test_hive_metastore.py tests/test_hiveserver2_integration.py tests/test_hive_checksums_integration.py -v
         env:
           LAKEDIFF_HMS_URI: thrift://localhost:9083
           LAKEDIFF_HMS_WAREHOUSE: /tmp/lakediff-hms

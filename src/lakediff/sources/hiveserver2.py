@@ -14,6 +14,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from lakediff.checksum import DEFAULT_PARTITION
 from lakediff.errors import SourceError
 from lakediff.sources.hivevalues import convert_columns
 
@@ -54,7 +55,6 @@ def build_select(database: str, table: str, columns: list[str]) -> str:
 
 _NUMERIC = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
 _NUMERIC_TYPES = ("tinyint", "smallint", "int", "integer", "bigint", "float", "double", "decimal")
-DEFAULT_PARTITION = "__HIVE_DEFAULT_PARTITION__"
 
 
 def _hive_literal(value: str, hive_type: str) -> str:
@@ -106,35 +106,60 @@ def read_hiveserver2(
     partition_columns: set[str] | None = None,
 ) -> pa.RecordBatchReader:
     """Stream ``SELECT <schema columns> FROM database.table [WHERE condition]`` as ``schema``."""
-    batch_size = int(cfg.get("batch_size", DEFAULT_BATCH_SIZE))
-    session = {str(k): str(v) for k, v in (cfg.get("session_config") or {}).items()}
     sql = build_select(database, table, schema.names)
     if condition:
         sql += f" WHERE {condition}"
+    return stream_query(cfg, sql, schema, char_columns, partition_columns)
+
+
+def run_query(cfg: dict[str, Any], sql: str) -> list[tuple]:
+    """Run a query returning few rows (e.g. aggregates)."""
+    return list(stream_rows(cfg, sql))
+
+
+def stream_rows(cfg: dict[str, Any], sql: str, batch_size: int | None = None) -> Iterator[Any]:
+    """Raw rows of a query, in batches of ``batch_size`` (lists of rows), or one by one."""
+    session = {str(k): str(v) for k, v in (cfg.get("session_config") or {}).items()}
+    conn = connect_hiveserver2(cfg)
+    try:
+        cursor = conn.cursor(convert_types=False, configuration=session or None)
+        try:
+            cursor.execute(sql)
+            while rows := cursor.fetchmany(batch_size or DEFAULT_BATCH_SIZE):
+                if batch_size:
+                    yield rows
+                else:
+                    yield from rows
+        except SourceError:
+            raise
+        except Exception as e:
+            raise SourceError(f"HiveServer2 query failed ({sql}): {e}") from e
+        finally:
+            cursor.close()
+    finally:
+        conn.close()
+
+
+def stream_query(
+    cfg: dict[str, Any],
+    sql: str,
+    schema: pa.Schema,
+    char_columns: set[str],
+    partition_columns: set[str] | None = None,
+) -> pa.RecordBatchReader:
+    """Stream a query's rows (one column per field of ``schema``) converted to ``schema``."""
+    batch_size = int(cfg.get("batch_size", DEFAULT_BATCH_SIZE))
     markers = [i for i, name in enumerate(schema.names) if name in (partition_columns or set())]
 
     def batches() -> Iterator[pa.RecordBatch]:
-        conn = connect_hiveserver2(cfg)
-        try:
-            cursor = conn.cursor(convert_types=False, configuration=session or None)
-            try:
-                cursor.execute(sql)
-                while rows := cursor.fetchmany(batch_size):
-                    columns = [[r[i] for r in rows] for i in range(len(schema))]
-                    for i in markers:  # the default partition is NULL, as when reading files
-                        columns[i] = [None if v == DEFAULT_PARTITION else v for v in columns[i]]
-                    table = convert_columns(columns, schema)
-                    for name in char_columns & set(schema.names):
-                        i = schema.get_field_index(name)
-                        table = table.set_column(i, schema.field(i), pc.utf8_rtrim(table[name], " "))
-                    yield from table.to_batches()
-            except SourceError:
-                raise
-            except Exception as e:
-                raise SourceError(f"HiveServer2 query failed ({sql}): {e}") from e
-            finally:
-                cursor.close()
-        finally:
-            conn.close()
+        for rows in stream_rows(cfg, sql, batch_size):
+            columns = [[r[i] for r in rows] for i in range(len(schema))]
+            for i in markers:  # the default partition is NULL, as when reading files
+                columns[i] = [None if v == DEFAULT_PARTITION else v for v in columns[i]]
+            table = convert_columns(columns, schema)
+            for name in char_columns & set(schema.names):
+                i = schema.get_field_index(name)
+                table = table.set_column(i, schema.field(i), pc.utf8_rtrim(table[name], " "))
+            yield from table.to_batches()
 
     return pa.RecordBatchReader.from_batches(schema, batches())

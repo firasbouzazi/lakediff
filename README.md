@@ -66,6 +66,7 @@ catalogs:
       # user: ${HS2_USER}          # LDAP / PLAIN
       # password: ${HS2_PASSWORD}
       use_ssl: true
+    # checksums: hiveserver2       # have HiveServer2 compute the checksums (see Hive tables)
   dbx:
     format: unity                  # Databricks or the open-source Unity Catalog server
     uri: https://dbc-1234abcd.cloud.databricks.com
@@ -267,9 +268,10 @@ changes all of that. Buckets derived from the key are the same on both sides wha
 **Where the compute runs.** lakediff reads tables in place: nothing is exported, copied to a
 staging area or written back (it is read-only on both sides). In v0.1 the hashing runs in an
 in-process DuckDB, so the column values do stream to the machine running lakediff; run it close
-to the data (same region or VPC) for large tables. Pushing the hashing step down to the engine
-that already sits next to the data (Athena, Databricks SQL, Trino) is the main roadmap item: only
-1024 (count, checksum) pairs per side would then leave the warehouse.
+to the data (same region or VPC) for large tables. For Hive tables, HiveServer2 can compute the
+checksums itself: only the 1,024 bucket totals and the rows of the buckets that differ leave the
+cluster (see [Checksums computed by HiveServer2](#checksums-computed-by-hiveserver2)). Databricks
+SQL, Trino and Athena are next.
 
 ## Comparison
 
@@ -353,6 +355,59 @@ Reading through HiveServer2:
   table goes over the HiveServer2 connection, which is slower than reading files: use it for the
   tables that need it.
 
+### Checksums computed by HiveServer2
+
+Reading a large Hive table means moving every row to the machine running lakediff. With
+`checksums: hiveserver2` on the catalog (it needs the `hiveserver2` block), HiveServer2 computes
+the bucket checksums of the catalog's tables in one query; only 1,024 bucket totals come back,
+then the rows of the buckets that differ. The other side is read and hashed locally as usual.
+It runs a cluster job, so it is opt-in (default `checksums: local`).
+
+```yaml
+  cdh:
+    format: hive
+    uri: thrift://metastore.example.com:9083
+    checksums: hiveserver2
+    hiveserver2:
+      host: hs2.example.com
+      auth: GSSAPI
+```
+
+```
+$ lakediff cdh.bench.orders delta:orders_delta --key order_id
+cdh.bench.orders@unversioned vs delta:orders_delta@version=0
+PASS  schema identical (6 columns)
+PASS  1,000,000 rows on both sides (scan)
+      left: checksums computed by HiveServer2
+      left: fetched 971 rows (1 bucket) from HiveServer2
+DIFF  1 / 1,024 buckets differ -> 1 row
+      1 changed
+WARN  `amount` differs on 1 row  <- NULL on the right only
+      e.g. order_id=424242: 971.83 -> NULL
+DIFF  tables differ
+```
+
+How both engines agree: the checksum is defined on text that Hive and DuckDB both produce (the
+value printed per type, then md5), see SPEC.md section 12. If the two engines print an equal value
+differently (for example a timestamp with nanoseconds, which lakediff reads to the microsecond),
+that bucket only looks different: its rows are fetched and compared locally, so the result is
+never wrong. With `where`, the predicate must translate to HiveQL exactly (column-vs-literal terms
+only), otherwise lakediff reads the table itself and says why
+(`left: checksums computed locally: ...`); so do tables whose compared columns include arrays,
+maps or structs (use `columns:` or `exclude:` to leave them out).
+
+Measured on one machine with the Hive 4 test containers, 1,000,000 rows, one changed:
+
+| Hive side | time | what crosses the network |
+|---|---|---|
+| files read directly (`read: auto`) | 1.0 s | every row, from the files |
+| through HiveServer2 (`read: hiveserver2`) | 36.1 s | every row, over Thrift |
+| `checksums: hiveserver2` | 14.5 s | 1,024 totals + 971 rows |
+
+The Hive query took 10.8 s of that on a single container; on a cluster it runs in parallel next
+to the data. Use it when the files are not reachable from where lakediff runs, for ACID tables
+(which always go through HiveServer2), or when the table is too large to move.
+
 ## Unity Catalog tables
 
 lakediff reads Delta tables registered in Unity Catalog, on Databricks or the open-source server,
@@ -431,6 +486,8 @@ DIFF  tables differ
 - AWS Glue: tables whose data access is governed by Lake Formation (no IAM access to the files)
   cannot be read yet; lakediff does not ask Lake Formation for temporary credentials. The Glue
   source is tested against moto, not a real AWS account.
+- Checksums computed by HiveServer2: arrays, maps, structs and `timestamp with local time zone`
+  columns, and `where` predicates with functions, make lakediff read the table itself.
 - Hive and Glue partitions are listed in full from the catalog before pruning, which can take a while
   for tables with hundreds of thousands of partitions.
 
@@ -438,7 +495,7 @@ DIFF  tables differ
 
 - WebHDFS/HttpFS access for Hive files
 - S3 Tables, Lake Formation credential vending for Glue
-- Pushdown of the bucket checksums to Athena, Databricks SQL and Trino
+- Bucket checksums computed by Databricks SQL, Trino and Athena (HiveServer2 is done)
 - Airflow operator and a GitHub Action
 - HTML report
 

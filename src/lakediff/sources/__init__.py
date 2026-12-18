@@ -4,14 +4,42 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import Protocol
 
 import pyarrow as pa
 
 from lakediff.config import TableRef
-from lakediff.normalize import normalize_arrow_type
+from lakediff.normalize import Rules, normalize_arrow_type
 
 # read(columns, where): ``where`` is a hint a source may use to skip data that cannot match.
 ReadFn = Callable[[Sequence[str] | None, str | None], pa.RecordBatchReader]
+
+
+@dataclass
+class ChecksumRequest:
+    """What the engine needs from a remote side (SPEC.md section 12)."""
+
+    columns: list[str]  # compared columns, in this table's names
+    types: list[str]  # their common DuckDB types
+    key_idx: list[int]
+    buckets: int
+    rules: Rules
+    where: str | None
+
+
+class RemoteChecksums(Protocol):
+    """Bucket checksums computed by the engine that serves the table."""
+
+    engine: str  # for the report, e.g. "HiveServer2"
+
+    def prepare(self, request: ChecksumRequest) -> None:
+        """Build the queries; raise ``lakediff.checksum.Unsupported`` when it cannot."""
+
+    def checksums(self) -> list[tuple[int, int, int, int]]:
+        """(bucket, rows, sum of hash part 0, sum of hash part 1) for every non-empty bucket."""
+
+    def fetch(self, buckets: Sequence[int] | None) -> pa.RecordBatchReader:
+        """Rows of these buckets (all rows if None): the compared columns, then ``__bucket``."""
 
 
 @dataclass
@@ -25,6 +53,7 @@ class OpenedTable:
     _read: ReadFn
     # What the last read skipped, for the report, e.g. "read 2 of 30 partitions (where)".
     scan_notes: list[str] = field(default_factory=list)
+    remote: RemoteChecksums | None = None  # set when the catalog computes checksums remotely
 
     @property
     def label(self) -> str:
